@@ -14,9 +14,42 @@
 // that hands HDReaderOptions a recorder in every realm. <reader-options.js> is
 // the file of the commit the golden describes: main's, without the profile
 // layer (99960c7c at first, main 67a4e968 for the search page's keys of #663,
-// main fd53c854 for its history and keybind scope of #666). The capture is a
-// run of main's suites at that commit; running
-// this on the branch's reader-options.js records that file's behaviour instead.
+// main fd53c854 for its history and keybind scope of #666, and that file with
+// YouTube mining's experimental flag, `youtubeMining`, added after
+// `netflixPreviewScreenshots` as main's registry has it, and Multiple
+// languages' flag, `multipleLanguages`, after it, for the flags' defaults in
+// every record, `compact-popup-anki` added to its GLOSSARY_LAYOUT_MODES for
+// #673's third Compact glossaries value, and Advanced → User scripts'
+// `userScripts` in place of `customPopupJavascript`, which migrates into it,
+// with each package's Script Store source).
+// When Google Docs and YouTube mining became global options, on by default,
+// and Netflix preview screenshots folded into Netflix mining, the golden was
+// not re-recorded: each recorded result lost those three experimental flags
+// and gained `googleDocs` and `youtubeMining` at their defaults, in
+// DEFAULT_OPTIONS order, after reader-options.js was checked to give exactly
+// that for every record (and the old stored hash once `experimental` is put
+// back), as its `recordedFrom` says. When Crunchyroll mining joined
+// Experimental features, each recorded result likewise gained
+// `crunchyrollMining: false` after `netflixMining` in `experimental`, after
+// reader-options.js was checked to give exactly that for every record (and
+// the old stored hash once the flag is taken out). When the search page
+// gained Convert romaji to kana, each recorded result gained
+// `searchRomajiConversion: true` after `searchClickLookup` in the same way,
+// checked against reader-options.js for every record (and the old hashes once
+// the key is taken out). When More custom buttons joined Experimental
+// features, each recorded result gained `popupActions: false` after
+// `multipleLanguages` in `experimental` the same way. When Word highlighting
+// gained Other note types (#700), each recorded result gained
+// `wordHighlightNoteTypes: []` after `wordHighlightStyle` the same way. When
+// More custom buttons left Experimental features, each recorded result lost
+// `popupActions` the same way (42 stored projections held it). When Profiles
+// joined Experimental features (#796), each recorded result gained
+// `profiles: false` after `multipleLanguages` in `experimental` the same way
+// (42 stored projections hold it).
+// The capture is a run of main's suites at that commit;
+// running this on the branch's reader-options.js records that file's
+// behaviour instead. A golden's own inputs and suites make a capture too, one
+// line per suite, which reproduces it.
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -92,7 +125,9 @@ writeFileSync(output, `${JSON.stringify({
     + "recorded from reader-options.js before the profile layer (docs/languages.md 6.2). "
     + "`normalised` lists the keys of normaliseOptions' result that differ from `defaults`; the SHA-256 values are of "
     + "JSON.stringify of the complete results of normaliseOptions and projectStoredOptions, so key order is pinned too.",
-  recordedFrom: "bee-san/hachidori main fd53c854 extension/reader-options.js",
+  recordedFrom: "bee-san/hachidori main fd53c854 extension/reader-options.js with the youtubeMining and multipleLanguages "
+    + "experimental flags, the compact-popup-anki glossary layout and userScripts, with each package's Script Store "
+    + "source, in place of customPopupJavascript",
   defaults,
   entries: [],
 }).slice(0, -3)}[\n${body}\n]}\n`);

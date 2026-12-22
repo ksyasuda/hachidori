@@ -7,7 +7,7 @@ import {
   EMPTY_CUSTOM_DICTIONARY_SEMANTIC_REVISION, assertCustomSourceState,
   customDictionaryDocumentFor, customDictionaryDocumentLanguages, customDictionaryMetadataMatches,
   customDictionarySemanticRevision, emptyCustomDictionaryDocument, normaliseCustomDictionaryDocument,
-  parseCustomDictionary, personalDictionaryIdentity, personalDictionaryLanguage,
+  languageEntryCount, parseCustomDictionary, personalDictionaryIdentity, personalDictionaryLanguage,
 } from "./custom-dictionary.js";
 import { assertDictionaryUpdateSchedule, assertRecommendedDictionary, normaliseUpdateSettings, recommendedDictionarySource } from "./managed-dictionary-source.js";
 import { sameJsonValue } from "./json-value.js";
@@ -16,12 +16,12 @@ import {
 } from "./lookup-stats.js";
 import { withOverlayLookupDefault } from "./setup-state.js";
 import {
-  dictionaryStateWithoutProfiles, heldLanguages, optionsWithProfiles, optionsWithoutProfiles, packageRow, singleProfileRow,
-  singleProfileShape,
+  DICTIONARY_STATE_PROFILES_SCHEMA, dictionaryStateWithoutProfiles, heldLanguages, optionsWithProfiles, optionsWithoutProfiles,
+  packageRow, plainObject, singleProfileRow, singleProfileShape,
 } from "./profile-state.js";
 import { japaneseView } from "./japanese-view.js";
 import { languageName, languageNames } from "./language-names.js";
-import { hasLanguagePack } from "./sharing-languages.js";
+import { LANGUAGE_CODE, hasLanguagePack } from "./sharing-languages.js";
 
 export function backupRevisions(snapshot) {
   return Object.fromEntries(["state", "options", "document", "updates", "lookupStats", "wordStatusOverrides"].map(key => {
@@ -186,12 +186,8 @@ export async function assertBackupSnapshot(snapshot, { allowInvalidSettings = fa
 // ---------------------------------------------------------------------------
 
 const JAPANESE = "ja";
-const LANGUAGE_CODE = /^[a-z]{2,3}$/u;
 const INVALID_PROFILES = "The backup contains invalid language profiles.";
 
-function plainObject(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
 
 function invalidProfiles() {
   return new Error(INVALID_PROFILES);
@@ -280,14 +276,18 @@ function backupHeldLanguages(snapshot, profiles) {
 }
 
 function assertProfileOptions(options, allowInvalidSettings) {
-  const { applyOptionsPatch, profiles } = globalThis.HDReaderOptions;
+  const { applyOptionsPatch, profiles, withReaderKeysInProfiles } = globalThis.HDReaderOptions;
   if (!plainObject(options) || !Array.isArray(options.profiles)) throw invalidProfiles();
   const list = profiles(options);
-  // Every stored profile reads back; one that does not is not a setting. In
-  // version 1 a profile's id is its language code (decision 0002).
+  // Every stored profile reads back; one that does not is not a setting. A
+  // language's first profile has the language's code as its id, and a copy
+  // an id that names no language (docs/profiles.md 4).
   if (list.length !== options.profiles.length || list.length === 0
-      || list.some(profile => profile.id !== profile.language)) throw invalidProfiles();
-  if (!allowInvalidSettings && !sameJsonValue(options, applyOptionsPatch(options, {}))) {
+      || list.some(profile => profile.id !== profile.language && LANGUAGE_CODE.test(profile.id))) throw invalidProfiles();
+  // A backup from before activation and the popup's size became profile
+  // settings holds them at the top level (docs/profiles.md 7.1).
+  const laidOut = withReaderKeysInProfiles(options);
+  if (!allowInvalidSettings && !sameJsonValue(laidOut, applyOptionsPatch(laidOut, {}))) {
     throw new Error("The backup contains invalid reader settings.");
   }
   return list;
@@ -384,7 +384,7 @@ async function viewOmissions(snapshot, state, held) {
 async function assertPersonalPackages(snapshot, state, list, languages, omitted) {
   const codes = new Set([JAPANESE, ...Object.keys(languages), ...list.map(profile => profile.language), ...omitted.values()]);
   for (const code of codes) {
-    const identity = hasLanguagePack(code) ? personalDictionaryIdentity(code) : null;
+    const identity = personalDictionaryIdentity(code);
     if (identity === null) continue;
     const document = code === JAPANESE ? normaliseCustomDictionaryDocument(snapshot.document) : languageDocument(languages[code]);
     const entries = parseCustomDictionary(document.text, identity).entries;
@@ -457,7 +457,7 @@ export async function prepareBackupProfiles(snapshot, profiles) {
     ? { [JAPANESE]: { dictionaries: snapshot.state.dictionaries.map(({ id, enabled }) => ({ id, enabled })), groups: snapshot.state.groups } }
     : Object.fromEntries(kept.map(profile => [profile.id, profiles.dictionaryState.profiles[profile.id]]));
   const dictionaryState = {
-    schemaVersion: 2, revision: profiles.dictionaryState.revision, dictionaries: rows,
+    schemaVersion: DICTIONARY_STATE_PROFILES_SCHEMA, revision: profiles.dictionaryState.revision, dictionaries: rows,
     profiles: Object.fromEntries(Object.entries(lists).map(([id, entry]) => [id, {
       dictionaries: entry.dictionaries.filter(item => ids.has(item.id)), groups: entry.groups,
     }])),
@@ -494,11 +494,10 @@ export function backupEngineDictionaries(plan, fresh = new Map()) {
 
 // Personal entries of every language a backup restores.
 export function personalEntryCount(snapshot, profiles) {
-  let count = parseCustomDictionary(normaliseCustomDictionaryDocument(snapshot.document).text).entries.length;
+  let count = languageEntryCount(normaliseCustomDictionaryDocument(snapshot.document).text);
   for (const [code, part] of Object.entries(profiles?.languages ?? {})) {
-    const identity = hasLanguagePack(code) ? personalDictionaryIdentity(code) : null;
-    if (identity !== null && typeof part?.document?.text === "string") {
-      count += parseCustomDictionary(part.document.text, identity).entries.length;
+    if (personalDictionaryIdentity(code) !== null && typeof part?.document?.text === "string") {
+      count += languageEntryCount(part.document.text, code);
     }
   }
   return count;
@@ -553,7 +552,7 @@ function restoredProfileRecords(current, archived, dictionaries, plan, { overlay
     const items = entry.dictionaries.filter(item => installed.has(item.id));
     return [id, { dictionaries: items, groups: pruneGroupMemberships(entry.groups, items) }];
   }));
-  const state = { schemaVersion: 2, revision: revisions.state + 1, dictionaries: packages, profiles };
+  const state = { schemaVersion: DICTIONARY_STATE_PROFILES_SCHEMA, revision: revisions.state + 1, dictionaries: packages, profiles };
   const record = overlay ? withOverlayLookupDefault(plan.options) : plan.options;
   const options = { ...record, revision: revisions.options + 1, profiles: record.profiles.map(profile => {
     const view = projectDictionaryState(state, profile.id);

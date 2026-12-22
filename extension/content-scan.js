@@ -14,8 +14,9 @@
 
   // Same character set PR #549 gates lookups on: kana, halfwidth katakana, CJK
   // ideographs (including ext-A and ext-B), and the iteration/repeat marks.
-  // The search page's Clipboard monitor (search-shell.js) passes on only text
-  // with one, as the reader's isLookupWorthy searches only such text.
+  // Without profiles, or with Japanese used for lookups, the search page's
+  // Clipboard monitor (search-shell.js) passes on only text with one, as the
+  // reader's isLookupWorthy searches only such text.
   const JAPANESE_CHARACTER_PATTERN =
     /[々-〇〻぀-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ\u{20000}-\u{2fa1f}]/u;
 
@@ -722,9 +723,12 @@
         : candidate.scanEntries[0];
     }
 
+    // A profile rule can look the same word up in another profile (a held
+    // key), so the profile in effect is part of the word's identity.
     function candidateSignature(candidate) {
       const first = candidateStart(candidate);
-      return `${candidate.exactSelection === true}\u001f${first.offset}\u001f${candidate.matchOffset}\u001f${candidate.query}`;
+      const signature = `${candidate.exactSelection === true}\u001f${first.offset}\u001f${candidate.matchOffset}\u001f${candidate.query}`;
+      return candidate.profile ? `${signature}\u001f${candidate.profile.id}` : signature;
     }
 
     function sameAnchorNode(candidate, other) {

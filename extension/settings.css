@@ -313,7 +313,10 @@ button,
   font-weight: var(--weight-body);
   letter-spacing: normal;
 }
-.setup-resume {
+/* With two or more languages, the language Settings shows links to
+   Advanced → Languages, styled as Resume setup (docs/languages.md 16.3). */
+.setup-resume,
+.settings-language-link {
   display: block;
   margin: 14px 10px 0;
   font-size: var(--font-small);
@@ -327,28 +330,27 @@ button,
   font-size: var(--font-caption);
 }
 .settings-search { display: grid; gap: 6px; margin: 22px 10px 0; }
-/* The Language menu above the search field (docs/languages.md 16.3). */
-.settings-language { display: grid; gap: 6px; margin: 22px 10px 0; }
-.settings-language-picker { display: grid; gap: 6px; }
-.settings-language-picker select { width: 100%; min-width: 0; }
-.settings-language-actions { display: grid; gap: 6px; }
-.settings-language-status { color: var(--text-dim); font-size: var(--font-caption); overflow-wrap: anywhere; }
-.settings-language-status:empty { display: none; }
-.settings-language-status.is-error { color: var(--error); }
-.language-dialog h2, .language-dialog h3, .language-dialog p { margin: 0; }
-.language-dialog h3 { margin-top: 6px; font-size: var(--font-body); }
-.language-list { margin: 0; padding: 0; list-style: none; }
-.language-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: var(--row-padding) 16px; }
-.language-row + .language-row { border-top: 1px solid var(--border); }
+/* Advanced → Languages (docs/languages.md 16.3): a language's name and its own
+   name, and a menu with its button filling a field's control column, as
+   Advanced → Memory's menus do; on a phone the button goes under the menu. */
 .language-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; overflow-wrap: anywhere; }
 .language-native { color: var(--text-dim); }
-.language-remove { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border);
-  border-radius: var(--radius-surface); background: var(--surface-sunken); }
-.language-dialog-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-/* A row whose one button is hidden takes no space in the dialog's grid. */
-.language-dialog-buttons:has(> [hidden]:only-child) { display: none; }
-/* The heading's focus ring fits its text, as a section heading's does. */
-.language-dialog h2 { width: fit-content; }
+.language-row > button { margin-inline-start: auto; }
+.language-actions { width: 100%; min-width: 0; }
+.language-actions select { flex: 1 1 12em; width: auto; min-width: 0; }
+/* The card's status is a row of its own, so its rule spans the card. */
+#settings-language-status { display: block; }
+/* Language rules (section 8.1): a rule's language and order buttons, then its
+   conditions, each a row of controls that wraps on a phone. */
+.language-row.language-rule { display: grid; justify-content: stretch; }
+.language-row.language-rule > button { justify-self: start; margin-inline-start: 0; }
+.language-rule-head select { flex: 1 1 10em; width: auto; min-width: 0; }
+.language-rule-conditions { display: grid; gap: 6px; margin: 0; padding: 0; padding-inline-start: 16px; list-style: none; }
+.language-rule-condition { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.language-rule-condition select { flex: 0 1 12em; width: auto; min-width: 0; }
+.language-rule-condition input[type="text"] { flex: 1 1 14em; width: auto; min-width: 0; }
+.language-rule-condition input[type="number"] { flex: 0 0 5em; width: 5em; }
+.language-rule-condition > button { margin-inline-start: auto; }
 /* Settings every language shares (section 16.4). */
 .scope-note { color: var(--text-dim); }
 .field-hint > .scope-note { display: block; }
@@ -812,8 +814,7 @@ button.danger:hover:not(:disabled) {
   color: var(--text-dim);
   font-size: var(--font-small);
 }
-.import-decision-dialog,
-.language-dialog {
+.import-decision-dialog {
   width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);
   padding: 0;
@@ -823,12 +824,10 @@ button.danger:hover:not(:disabled) {
   color: var(--text);
   box-shadow: var(--shadow-overlay);
 }
-.import-decision-dialog::backdrop,
-.language-dialog::backdrop {
+.import-decision-dialog::backdrop {
   background: rgb(0 0 0 / 48%);
 }
-.import-decision-dialog form,
-.language-dialog form {
+.import-decision-dialog form {
   display: grid;
   gap: 16px;
   padding: 24px;
@@ -1022,7 +1021,7 @@ input[type="checkbox"] {
  * the drawing differs. Selections and one-off choices stay checkboxes.
  */
 .lookup-enable > input[type="checkbox"],
-input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input) {
+input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input, .user-script-enabled) {
   --switch-knob: var(--border-strong);
   appearance: none;
   width: 36px;
@@ -1034,40 +1033,40 @@ input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input) {
   cursor: pointer;
 }
 .lookup-enable > input[type="checkbox"]:checked,
-input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input):checked {
+input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input, .user-script-enabled):checked {
   --switch-knob: var(--accent-contrast);
   border-color: var(--accent-fill);
   background-color: var(--accent-fill);
   background-position: calc(100% - 1px) 50%;
 }
 .lookup-enable > input[type="checkbox"]:disabled,
-input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input):disabled {
+input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input, .user-script-enabled):disabled {
   cursor: default;
   opacity: 0.55;
 }
 @media (prefers-reduced-motion: no-preference) {
   .lookup-enable > input[type="checkbox"],
-  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input) {
+  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input, .user-script-enabled) {
     transition: background-position 120ms ease, background-color 120ms ease;
   }
 }
 /* Windows contrast themes: system colours, the knob's position still says which. */
 @media (forced-colors: active) {
   .lookup-enable > input[type="checkbox"],
-  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input) {
+  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input, .user-script-enabled) {
     forced-color-adjust: none;
     --switch-knob: CanvasText;
     border-color: CanvasText;
     background-color: Canvas;
   }
   .lookup-enable > input[type="checkbox"]:checked,
-  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input):checked {
+  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input, .user-script-enabled):checked {
     --switch-knob: HighlightText;
     border-color: Highlight;
     background-color: Highlight;
   }
   .lookup-enable > input[type="checkbox"]:disabled,
-  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input):disabled {
+  input:is(.dict-enabled, .audio-enabled, .keybind-enabled-input, .user-script-enabled):disabled {
     --switch-knob: GrayText;
     border-color: GrayText;
     background-color: Canvas;
@@ -1486,7 +1485,6 @@ textarea {
 .lookup-group,
 .anki-panel,
 .dict-list:not(:empty),
-.language-list:not(:empty),
 .dict-other-language-list:not(:empty),
 .dict-group-create,
 .dict-group,
@@ -1516,7 +1514,9 @@ textarea {
  */
 .design-controls .lookup-group,
 #keybind-settings,
-#audio-sources {
+#audio-sources,
+#user-script-settings,
+#script-store-settings {
   container-type: inline-size;
 }
 .lookup-group:has(> legend) {
@@ -2304,23 +2304,6 @@ textarea {
     grid-row: 1;
     gap: 5px;
   }
-  /* The Language menu sits above the section picker. */
-  .settings-language {
-    grid-column: 2;
-    grid-row: 1;
-    margin: 0;
-  }
-  .settings-sidebar:has(.settings-language) .settings-section-picker {
-    grid-row: 2;
-  }
-  .settings-sidebar:has(.settings-language) .settings-search {
-    grid-column: 2;
-    grid-row: 3;
-  }
-  .settings-language-actions {
-    grid-auto-flow: column;
-    justify-content: start;
-  }
   .settings-nav {
     display: none;
   }
@@ -2331,9 +2314,20 @@ textarea {
     font-size: var(--font-caption);
     overflow-wrap: anywhere;
   }
-  .setup-resume {
+  .setup-resume,
+  .settings-language-link {
     grid-column: 1;
     margin: 0;
+  }
+  /* The language link goes under Resume setup, so Search settings stays
+     beside the first link and Privacy policy under the links. */
+  .settings-sidebar:has(.settings-language-link) .settings-search {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .settings-sidebar:has(.settings-language-link) .privacy-link {
+    grid-column: 1;
+    margin-inline: 0;
   }
   .engine-status {
     grid-column: 1 / -1;
@@ -2357,11 +2351,6 @@ textarea {
 @media (max-width: 620px) {
   .lookup-group {
     container-type: inline-size;
-  }
-  /* Too narrow for the two buttons side by side: they stack, full width. */
-  .settings-language-actions {
-    grid-auto-flow: row;
-    justify-content: stretch;
   }
   /* On a phone a switch's description may run under the switch's column. */
   .lookup-enable + .field-hint {
@@ -2480,12 +2469,14 @@ textarea {
 #audio > p { margin: 0; }
 #audio-source-add { align-self: flex-start; }
 
-.custom-button-list {
+.custom-button-list,
+.language-list {
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.custom-button-row {
+.custom-button-row,
+.language-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2506,7 +2497,134 @@ textarea {
 }
 .custom-button-actions { display: flex; gap: 6px; }
 .custom-button-form { display: grid; gap: 8px; }
+.custom-button-form textarea { width: 100%; font-family: ui-monospace, monospace; }
+.custom-button-presets { display: grid; gap: 6px; min-width: 0; margin: 6px 0; padding: 0; border: 0; }
+.custom-button-presets > legend { padding: 0; }
+.custom-button-preset-list { display: flex; flex-wrap: wrap; gap: 6px; }
 .custom-button-form input[type="text"] { width: 100%; }
+
+/* Advanced → User scripts: a switch, the package and its actions on a row; an
+   off row is tinted across the card, as a library row is, and its name dims. */
+.user-script-list { margin: 0; padding: 0; list-style: none; }
+.user-script-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 14px;
+  margin-inline: -16px;
+  padding: var(--row-padding) 16px;
+  border-top: 1px solid var(--border);
+}
+.user-script-row.is-off { background: var(--surface-sunken); }
+.user-script-row.is-off .user-script-name { color: var(--text-dim); }
+.user-script-row[aria-current="true"] { box-shadow: inset 3px 0 var(--accent-fill); }
+.user-script-text { display: grid; gap: 3px; min-width: 0; }
+.user-script-name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.user-script-summary { color: var(--text-dim); font-size: var(--font-caption); overflow-wrap: anywhere; }
+.user-script-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; }
+/* A row's buttons draw their border only when pointed at or focused, so a list
+   of rows reads as rows rather than as a grid of boxes. */
+.user-script-actions button.ghost:not(:hover, :focus-visible),
+.user-script-actions button.ghost:disabled {
+  border-color: transparent;
+  background: transparent;
+}
+.user-script-confirm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--error);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+.user-script-confirm p { flex: 1 1 260px; min-width: 0; margin: 0; }
+.user-script-form {
+  display: grid;
+  gap: 14px;
+  margin-bottom: var(--row-padding);
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface-sunken);
+}
+.user-script-form h2 { font-size: var(--font-body); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.user-script-form input[type="text"] { width: 100%; }
+.user-script-part { display: grid; gap: 6px; }
+.user-script-part-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.user-script-part textarea {
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: var(--font-small);
+  line-height: 1.6;
+  tab-size: 2;
+}
+/* The code editor (code-editor.js) that replaces each textarea: at least as
+   tall as its textarea's rows, growing with the code to most of the window,
+   scrolling inside after that, and resizable. */
+.user-script-part .code-editor {
+  min-height: calc(10 * 1.6em + 22px);
+  max-height: 75vh;
+  overflow: hidden;
+  resize: vertical;
+}
+.user-script-part .code-editor[data-language="css"] { min-height: calc(6 * 1.6em + 22px); }
+.user-script-part .code-editor .cm-scroller { min-height: 0; }
+.user-script-problems { color: var(--error); }
+.user-script-problems:empty { display: none; }
+/* A file chooser drawn as a ghost button, for choices beside a primary one. */
+.file-button.ghost {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: var(--weight-body);
+  padding: 0 10px;
+}
+.file-button.ghost:hover {
+  border-color: var(--accent);
+  background: var(--surface-sunken);
+  filter: none;
+}
+@container (max-width: 560px) {
+  .user-script-row { grid-template-columns: auto minmax(0, 1fr); }
+  .user-script-actions { grid-column: 2; justify-content: flex-start; }
+}
+/* Advanced → User scripts → Script Store: a package's name, description and
+   details beside Install, Update or Installed. */
+.script-store-list { margin: 0; padding: 0; list-style: none; }
+.script-store-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 18px;
+  padding: var(--row-padding) 0;
+  border-top: 1px solid var(--border);
+}
+.script-store-text { display: grid; gap: 3px; min-width: 0; }
+.script-store-name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.script-store-description { max-width: 66ch; margin: 0; overflow-wrap: anywhere; }
+.script-store-details { color: var(--text-dim); font-size: var(--font-caption); overflow-wrap: anywhere; }
+.script-store-installed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  color: var(--ok);
+  font-weight: var(--weight-medium);
+}
+.script-store-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+/* View code: the package's JavaScript and CSS under its row, read-only. */
+.script-store-code { grid-column: 1 / -1; display: grid; gap: 6px; }
+.script-store-code .code-editor { max-height: 50vh; }
+.script-store-code .code-editor .cm-scroller { min-height: 0; }
+@container (max-width: 560px) {
+  .script-store-row { grid-template-columns: minmax(0, 1fr); }
+  /* View code, Install, Update and Installed keep their own width under the text. */
+  .script-store-actions { justify-content: flex-start; }
+}
 
 .keybind-list {
   margin: 0;
@@ -2611,7 +2729,8 @@ textarea {
     white-space: nowrap;
   }
 }
-.browser-shortcut-list {
+.browser-shortcut-list,
+.word-note-type-list {
   display: grid;
   gap: 8px;
   margin: 0;
@@ -2619,7 +2738,9 @@ textarea {
   border-top: 1px solid var(--border);
   list-style: none;
 }
-.browser-shortcut-list li {
+.word-note-type-list:empty { display: none; }
+.browser-shortcut-list li,
+.word-note-type-list li {
   display: flex;
   justify-content: space-between;
   flex-wrap: wrap;
@@ -2662,3 +2783,28 @@ textarea {
   border-radius: var(--radius-control);
   background: var(--surface-sunken);
 }
+/* Settings → Profiles (docs/profiles.md 6): the default choice, the name with
+   what the profile reads in and holds, and its actions, which wrap under the
+   name on a phone. */
+.profile-row { flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.profile-row > input[type="radio"] { flex: none; margin: 0; }
+.profile-row-body { display: flex; flex: 1 1 16em; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.profile-name { flex: 1 1 12em; width: auto; min-width: 0; font-weight: var(--weight-medium); }
+.profile-meta { white-space: nowrap; }
+.profile-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.profile-badge {
+  padding: 1px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--text);
+  font-size: var(--font-caption);
+  font-weight: var(--weight-medium);
+}
+.profile-badge-edited {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text-dim);
+}
+.profile-actions { flex: none; margin-inline-start: auto; }
+.profile-row > .profile-actions { margin-inline-start: auto; }

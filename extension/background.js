@@ -4,8 +4,8 @@
 // worker start about 2 ms later (Chrome 152).
 import {
   DEFAULT_OPTIONS, normaliseOptions, validateOptionsPatch, OFFSCREEN_DOCUMENT, TARGET, UPDATE_TARGET, AUDIO_TARGET,
-  SETUP_TARGET, PAGE_ZOOM_TARGET, BACKUP_LIFECYCLE_PORT, WORKER_TARGET, DICTIONARY_STATE_KEY, OPTIONS_KEY,
-  CLIPBOARD_TARGET, searchPageSender,
+  SETUP_TARGET, PAGE_ZOOM_TARGET, PAGE_USER_SCRIPTS_TARGET, BACKUP_LIFECYCLE_PORT, WORKER_TARGET, DICTIONARY_STATE_KEY,
+  OPTIONS_KEY, CLIPBOARD_TARGET, searchPageSender,
   ankiSettingsSender, writeLocalState, ensureOffscreen, relay, readDictionaryStorage, optionsRevision, readerPageSender,
   serialiseStorage, workerReply, failureReply, requestProfileId, updateLookupProfiles,
 } from "./background-core.js";
@@ -24,9 +24,9 @@ import {
   SHARED_STATE_KEYS, sharingHost, dictionaryCount, LOCAL_UPLOAD_OWNER, answerUploadRequest, sharingLinked,
   forwardToHost, forwardWorkerRequest, serialiseSharingTransition, SHARING_HANDLERS, initialiseSharing,
 } from "./background-sharing.js";
-import {
-  NETFLIX_TARGET, NETFLIX_RECORDER_PORT, NETFLIX_WATCH_URL, adoptNetflixRecorder, handleNetflixRequest,
-} from "./background-netflix.js";
+import { netflixMining } from "./background-netflix.js";
+import { youtubeMining } from "./background-youtube.js";
+import { crunchyrollMining } from "./background-crunchyroll.js";
 import { extensionApi as chrome } from "./browser-api.js";
 import { captureDebugLog, openDebugLogStore } from "./debug-log.js";
 import { describeErrorOrJson } from "./error-text.js";
@@ -40,15 +40,19 @@ import "./external-links.js";
 import "./dictionary-group-state.js";
 import "./word-status-overrides.js";
 import { sameJsonValue } from "./json-value.js";
-import { OVERLAY_MODE } from "./overlay-mode.js";
+import { HOST_CAPABILITIES, OVERLAY_MODE } from "./overlay-mode.js";
 import {
   FIRST_INSTALL_OPTIONS, OVERLAY_MODE_OPTIONS, SETUP_STATE_KEY, STARTUP_PAGE, initialSetupState, overlayAnkiOptions,
-  withOverlayLookupDefault,
+  profilesWithoutLookupMode,
 } from "./setup-state.js";
-import { applyCustomJavaScript } from "./custom-javascript.js";
+import { applyCustomJavaScript, runPageUserScripts } from "./custom-javascript.js";
 import { applyGoogleDocsFlag } from "./google-docs.js";
+import { applyLanguageScripts } from "./language-scripts.js";
 import { applyNetflixFlag } from "./netflix.js";
+import { applyYouTubeFlag } from "./youtube.js";
+import { applyCrunchyrollFlag } from "./crunchyroll.js";
 import { openSearchPage } from "./search-window.js";
+import { BUILD_VERSION } from "./build-version.js";
 
 /*
  * Service worker for Hachidori.
@@ -70,6 +74,30 @@ import { openSearchPage } from "./search-window.js";
 // failed replies, kept across its restarts in the extension's debug log ring
 // (debug-log.js).
 captureDebugLog(globalThis, { context: "service-worker", store: openDebugLogStore(globalThis.indexedDB) });
+
+// An unpacked copy whose files are replaced in place can keep running the
+// previous release's scripts after a browser restart: Chrome reports the new
+// manifest and pages load the new files, but it re-registers the worker only
+// when the extension reloads (#706). Reload once per version, so a host that
+// cannot refresh its worker keeps working instead of reloading forever.
+const STALE_WORKER_RELOAD_KEY = "staleWorkerReload";
+if (BUILD_VERSION !== chrome.runtime.getManifest().version) {
+  reloadStaleWorker().catch((error) => { // NOSONAR -- top-level await prevents this MV3 worker from activating.
+    console.error("hachidori: could not reload the out-of-date service worker:", describeErrorOrJson(error));
+  });
+}
+
+async function reloadStaleWorker() {
+  const version = chrome.runtime.getManifest().version;
+  const stored = await chrome.storage.local.get(STALE_WORKER_RELOAD_KEY);
+  if (stored[STALE_WORKER_RELOAD_KEY] === version) {
+    console.error(`hachidori: the service worker runs ${BUILD_VERSION}'s scripts, not ${version}'s;`
+      + " reload Hachidori in chrome://extensions");
+    return;
+  }
+  await writeLocalState({ [STALE_WORKER_RELOAD_KEY]: version });
+  chrome.runtime.reload();
+}
 
 // The overlay host (Electron 43) exposes chrome.alarms, and create()/get()
 // even record the alarm, but onAlarm never dispatches to the worker; a host
@@ -132,9 +160,10 @@ let languageBadge = null;
 async function syncLanguageBadge(api, { hadProfiles = false } = {}) {
   if (typeof api.action?.setBadgeText !== "function") return;
   try {
-    const { LANGUAGE_SELECTION_KEY, activeProfileId, hasProfiles, profiles } = globalThis.HDReaderOptions;
+    const { LANGUAGE_SELECTION_KEY, activeProfileId, hasProfiles, languagesEnabled, profiles } = globalThis.HDReaderOptions;
     const stored = await api.storage.local.get([OPTIONS_KEY, LANGUAGE_SELECTION_KEY]);
-    const list = hasProfiles(stored[OPTIONS_KEY]) ? profiles(stored[OPTIONS_KEY]) : [];
+    const shown = hasProfiles(stored[OPTIONS_KEY]) && languagesEnabled(stored[OPTIONS_KEY]);
+    const list = shown ? profiles(stored[OPTIONS_KEY]) : [];
     const id = activeProfileId(stored[OPTIONS_KEY], stored[LANGUAGE_SELECTION_KEY]);
     const text = list.length < 2 ? "" : (list.find(profile => profile.id === id)?.language ?? id).toUpperCase();
     if (text === languageBadge || (languageBadge === null && text === "" && list.length === 0 && !hadProfiles)) return;
@@ -173,9 +202,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !changes[OPTIONS_KEY]) return;
   void reconcileAnkiIndex();
-  void applyCustomJavaScript(chrome, normaliseOptions(changes[OPTIONS_KEY].newValue).customPopupJavascript);
-  void applyGoogleDocsFlag(chrome, normaliseOptions(changes[OPTIONS_KEY].newValue).experimental.googleDocs);
+  void applyCustomJavaScript(chrome, normaliseOptions(changes[OPTIONS_KEY].newValue).userScripts);
+  void applyGoogleDocsFlag(chrome, normaliseOptions(changes[OPTIONS_KEY].newValue).googleDocs);
   void applyNetflixFlag(chrome, normaliseOptions(changes[OPTIONS_KEY].newValue).experimental.netflixMining);
+  void applyYouTubeFlag(chrome, normaliseOptions(changes[OPTIONS_KEY].newValue).youtubeMining);
+  void applyCrunchyrollFlag(chrome, normaliseOptions(changes[OPTIONS_KEY].newValue).experimental.crunchyrollMining);
+  void applyLanguageScripts(chrome, globalThis.HDReaderOptions.hasProfiles(changes[OPTIONS_KEY].newValue));
   const { lowMemoryMode, dictionaryEntryStorage, dictionaryIndexStorage, useLessRamByDefault } = normaliseOptions(changes[OPTIONS_KEY].newValue);
   const previous = normaliseOptions(changes[OPTIONS_KEY].oldValue);
   if (lowMemoryMode === previous.lowMemoryMode && dictionaryEntryStorage === previous.dictionaryEntryStorage
@@ -207,30 +239,20 @@ chrome.storage.onChanged.addListener((changes, area) => {
   sharingHost?.wordStatusChanged(revision);
 });
 
-// Only this extension's own recorder page, framed in a Netflix tab, may
-// connect, and only while Netflix mining is on: the page is web-accessible to
-// Netflix, so a frame the page made itself is refused with the switch off.
+// Experimental Netflix and YouTube mining (background-video.js): each site's
+// recorder frame connects on its own port, which the site's service accepts
+// only from this extension's recorder page for that site while its switch is
+// on, and its reader's requests go to its own target.
+const VIDEO_SITES = [netflixMining, youtubeMining, crunchyrollMining];
+
 chrome.runtime.onConnect.addListener(port => {
-  if (port.name !== NETFLIX_RECORDER_PORT) return;
-  const { sender } = port;
-  const tabId = sender?.tab?.id;
-  if (sender?.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("netflix-recorder.html")
-      || typeof tabId !== "number" || !sender.frameId || !NETFLIX_WATCH_URL.test(sender.tab.url ?? "")) {
-    port.disconnect();
-    return;
-  }
-  let open = true;
-  port.onDisconnect.addListener(() => { open = false; });
-  chrome.storage.local.get(OPTIONS_KEY).then(stored => {
-    if (!open) return;
-    if (normaliseOptions(stored[OPTIONS_KEY]).experimental.netflixMining === true) adoptNetflixRecorder(tabId, port);
-    else port.disconnect();
-  }, () => port.disconnect());
+  VIDEO_SITES.find(site => site.recorderPort === port.name)?.connectRecorder(port);
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.target !== NETFLIX_TARGET) return false;
-  handleNetflixRequest(message, sender).then(result => sendResponse(workerReply(message, result)),
+  const site = VIDEO_SITES.find(entry => entry.target === message?.target);
+  if (site === undefined) return false;
+  site.handleRequest(message, sender).then(result => sendResponse(workerReply(message, result)),
     error => sendResponse(failureReply(message, error)));
   return true;
 });
@@ -285,6 +307,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   chrome.tabs.getZoom(tabId).then((zoomFactor) => sendResponse(workerReply(message, { zoomFactor })),
     (error) => sendResponse(failureReply(message, error)));
+  return true;
+});
+
+// An overlay's reader asks for its page's user scripts as it starts there.
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target !== PAGE_USER_SCRIPTS_TARGET) return false;
+  const tabId = sender.tab?.id;
+  if (!HOST_CAPABILITIES.pageWorldUserScripts || sender.id !== chrome.runtime.id
+    || message.type !== "hd_user_scripts_run" || !Number.isInteger(tabId)) {
+    sendResponse(failureReply(message, new Error("Unknown user scripts request.")));
+    return false;
+  }
+  chrome.storage.local.get(OPTIONS_KEY)
+    .then(stored => runPageUserScripts(chrome, { tabId, documentIds: [sender.documentId] },
+      normaliseOptions(stored[OPTIONS_KEY]).userScripts))
+    .then(result => sendResponse(workerReply(message, result)), (error) => sendResponse(failureReply(message, error)));
   return true;
 });
 
@@ -519,10 +557,15 @@ async function seedOverlayModeOptions() {
   });
   await sharingReady;
   await serialiseStorage(async () => {
-    const { options } = await readDictionaryStorage();
-    if (sharingLinked || withOverlayLookupDefault(options) === options) return;
-    await WORKER_HANDLERS.hd_options_write({ target: WORKER_TARGET, type: "hd_options_write", requestId: null,
-      baseRevision: optionsRevision(options), options: { lookupMode: OVERLAY_MODE_OPTIONS.lookupMode } });
+    if (sharingLinked) return;
+    // One write for each profile that never chose (docs/profiles.md 7.1), in
+    // turn: each write is checked against the revision the one before it left.
+    await profilesWithoutLookupMode((await readDictionaryStorage()).options).reduce(async (written, profileId) => {
+      await written;
+      const { options } = await readDictionaryStorage();
+      await WORKER_HANDLERS.hd_options_write({ target: WORKER_TARGET, type: "hd_options_write", requestId: null,
+        baseRevision: optionsRevision(options), profileId, options: { lookupMode: OVERLAY_MODE_OPTIONS.lookupMode } });
+    }, Promise.resolve());
   });
 }
 
@@ -624,16 +667,19 @@ void chrome.storage.local.get(OPTIONS_KEY).then(stored => {
   // The toolbar badge names the active language once the records have profiles.
   if (globalThis.HDReaderOptions.hasProfiles(stored[OPTIONS_KEY])) void syncLanguageBadge(chrome);
   const options = normaliseOptions(stored[OPTIONS_KEY]);
-  void applyCustomJavaScript(chrome, options.customPopupJavascript);
-  void applyGoogleDocsFlag(chrome, options.experimental.googleDocs);
+  void applyCustomJavaScript(chrome, options.userScripts);
+  void applyGoogleDocsFlag(chrome, options.googleDocs);
   void applyNetflixFlag(chrome, options.experimental.netflixMining);
+  void applyYouTubeFlag(chrome, options.youtubeMining);
+  void applyCrunchyrollFlag(chrome, options.experimental.crunchyrollMining);
+  void applyLanguageScripts(chrome, globalThis.HDReaderOptions.hasProfiles(stored[OPTIONS_KEY]));
 });
 // Firefox grants userScripts only when Settings asks for it, so the saved code
 // applies once that grant arrives.
 chrome.permissions?.onAdded.addListener(({ permissions = [] }) => {
   if (!permissions.includes("userScripts")) return;
   void chrome.storage.local.get(OPTIONS_KEY)
-    .then(stored => applyCustomJavaScript(chrome, normaliseOptions(stored[OPTIONS_KEY]).customPopupJavascript));
+    .then(stored => applyCustomJavaScript(chrome, normaliseOptions(stored[OPTIONS_KEY]).userScripts));
 });
 
 if (OVERLAY_MODE) {

@@ -1158,13 +1158,15 @@ html[data-hoshidicts-theme="girlypop"],
   border: 1px solid var(--hoshidicts-border-strong);
   border-radius: 14px;
   background: var(--hoshidicts-popup-background);
+  /* Backdrop filters change Chromium's page text antialiasing, including
+     blur on the minimum supported Chrome. Keep them opt-in through CSS. */
   -webkit-backdrop-filter: var(
     --gsm-hoshidicts-popup-backdrop-filter,
-    blur(16px) saturate(1.08)
+    none
   );
   backdrop-filter: var(
     --gsm-hoshidicts-popup-backdrop-filter,
-    blur(16px) saturate(1.08)
+    none
   );
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.07),
@@ -1312,6 +1314,14 @@ html[data-hoshidicts-theme="girlypop"],
   overflow-x: hidden;
   overflow-y: auto;
   padding: var(--hd-popup-padding);
+}
+
+/* Chromium draws text in a scroller without an opaque background of its own
+   in greyscale. When the popup is opaque, the scroller repaints the popup's
+   background so its text keeps subpixel antialiasing (#784); a translucent
+   popup leaves it transparent so the background is not drawn twice. */
+:host([data-hoshidicts-opaque="on"]) .gsm-hoshidicts-content-scroll {
+  background: inherit;
 }
 
 .gsm-hoshidicts-content-scroll::-webkit-scrollbar,
@@ -2033,13 +2043,13 @@ html[data-hoshidicts-theme="girlypop"],
 /* With labelled custom buttons the toolbar would wrap above the headword at
    its natural width; keep the shared row by letting it shrink from a fixed
    basis instead (the labels truncate, see .gsm-hoshidicts-text-action-label). */
-.gsm-hoshidicts-entry-header:has(> .gsm-hoshidicts-entry-actions > .gsm-hoshidicts-text-action-button)
+.gsm-hoshidicts-entry-header:has(> .gsm-hoshidicts-entry-actions
+    > .gsm-hoshidicts-text-action-button:not([data-custom-button-icon]))
   > .gsm-hoshidicts-entry-actions {
   flex: 1 1 270px;
 }
 
-.gsm-hoshidicts-entry-actions > .gsm-hoshidicts-external-link-button,
-.gsm-hoshidicts-entry-actions > .gsm-hoshidicts-custom-anki-button {
+.gsm-hoshidicts-entry-actions > .gsm-hoshidicts-text-action-button {
   /* Natural width, but still able to shrink so the row never overflows. */
   flex: 0 1 auto;
   min-width: var(--hd-control-size);
@@ -2238,6 +2248,22 @@ html[data-hoshidicts-theme="girlypop"],
   border-radius: 50%;
   content: "";
   animation: gsm-hoshidicts-spin 0.8s linear infinite;
+}
+
+/* A custom button with an icon (More custom buttons) is square, like the
+   built-in actions; its name stays its accessible name. */
+.gsm-hoshidicts-text-action-button[data-custom-button-icon] {
+  flex: 0 0 var(--hd-control-size);
+  width: var(--hd-control-size);
+  padding: 0;
+}
+
+.gsm-hoshidicts-text-action-button[hidden] {
+  display: none;
+}
+
+.gsm-hoshidicts-text-action-label.gsm-hoshidicts-custom-action-icon {
+  font-size: 0;
 }
 
 .gsm-hoshidicts-text-action-label {
@@ -3072,6 +3098,17 @@ html[data-hoshidicts-theme="girlypop"],
   list-style-position: outside;
   /* Hachidori: a disclosure reads as clickable. */
   cursor: pointer;
+}
+
+/* Hachidori (#783): Jitendex-style tag pills (`data-sc-class="tag"`) pad an
+ * inline span, whose background covers the font's whole content area. The
+ * popup's CJK fonts make that about 1.45em, so a pill filled the line and
+ * stacked pills touched, with the Latin label sitting low. An inline-block
+ * sizes the pill from its own line height instead, as Yomitan's Latin-first
+ * font does. */
+:where(.gsm-hoshidicts-glossary-content) [data-sc-class~="tag"] {
+  display: inline-block;
+  line-height: 1.2;
 }
 
 /* Design → Definitions → Compact glossaries (`glossaryLayoutMode`) puts a

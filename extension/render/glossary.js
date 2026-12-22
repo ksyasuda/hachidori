@@ -240,10 +240,40 @@
     return morae;
   }
 
+  // #810's accent-phrase notation: each phrase's H/L levels, "." between
+  // phrases and a final "-" on a phrase that does not drop after its last
+  // mora: 月雪花 LH.LH.LH, いの一番 HL.LHLL, 千載一遇 LHHH-.LHHH-. A pattern
+  // with neither mark is the plain form, one level per mora and optionally the
+  // particle's. Null for a pattern that is not in this notation.
+  const ACCENT_PHRASE_NOTATION = /^[HL]+-?(?:\.[HL]+-?)*$/u;
+  function accentPhrases(positions) {
+    if (typeof positions !== "string" || !/[.-]/u.test(positions) || !ACCENT_PHRASE_NOTATION.test(positions)) {
+      return null;
+    }
+    let start = 0;
+    return positions.split(".").map((phrase) => {
+      const levels = phrase.replace("-", "");
+      const value = { start, levels, heiban: phrase.endsWith("-") };
+      start += levels.length;
+      return value;
+    });
+  }
+
+  // A pattern as one level per mora and then the particle's: an accent-phrase
+  // pattern's particle is high after a final "-" and low otherwise.
+  function pitchAccentLevels(positions) {
+    const phrases = accentPhrases(positions);
+    if (phrases === null) return positions;
+    return phrases.map(({ levels }) => levels).join("") + (phrases.at(-1).heiban ? "H" : "L");
+  }
+
   // A downstep within the word, or a pattern giving each mora's level and
   // optionally the following particle's. moraCount null accepts any length.
   function isPitchForMorae(positions, moraCount) {
     if (typeof positions === "string") {
+      if (accentPhrases(positions) !== null) {
+        return moraCount === null || pitchAccentLevels(positions).length === moraCount + 1;
+      }
       return /^[HL]+$/u.test(positions)
         && (moraCount === null || (positions.length >= moraCount && positions.length <= moraCount + 1));
     }
@@ -256,11 +286,9 @@
       return null;
     }
 
-    const levels = morae.map((_, index) => isMoraPitchHigh(index, positions) ? "high" : "low");
-    const levelAfterWord = isMoraPitchHigh(morae.length, positions) ? "high" : "low";
     return morae.map((text, index) => {
-      const level = levels[index];
-      const nextLevel = levels[index + 1] || levelAfterWord;
+      const level = isMoraPitchHigh(index, positions) ? "high" : "low";
+      const nextLevel = isNextMoraPitchHigh(index, positions) ? "high" : "low";
       return {
         text,
         level,
@@ -275,13 +303,29 @@
   // string of H/L levels, one per mora and optionally the particle's.
   function isMoraPitchHigh(moraIndex, pitchPositions) {
     if (typeof pitchPositions === "string") {
-      return pitchPositions[moraIndex] === "H";
+      return pitchAccentLevels(pitchPositions)[moraIndex] === "H";
     }
     switch (pitchPositions) {
       case 0: return moraIndex > 0;
       case 1: return moraIndex < 1;
       default: return moraIndex > 0 && moraIndex < pitchPositions;
     }
+  }
+
+  // The level the pitch takes after a mora within its accent phrase: a
+  // phrase's last mora is followed by the next phrase's start, which is no
+  // downstep or rise of its own, so it is high only after a final "-".
+  function isNextMoraPitchHigh(moraIndex, pitchPositions) {
+    const phrase = accentPhrases(pitchPositions)?.find(({ start, levels }) => moraIndex === start + levels.length - 1);
+    return phrase ? phrase.heiban : isMoraPitchHigh(moraIndex + 1, pitchPositions);
+  }
+
+  // Each accent phrase's downstep counted within the phrase, as Daijirin and
+  // Shinmeikai number them (月雪花 2, 2, 2): 0 for one with a final "-" and no
+  // drop. Null for a pattern that is not in accent-phrase notation.
+  function accentPhraseDownsteps(positions) {
+    return accentPhrases(positions)?.map(({ levels, heiban }) =>
+      getDownstepPositions(levels + (heiban ? "H" : "L"))[0]) ?? null;
   }
 
   function getDownstepPositions(pitchString) {
@@ -301,13 +345,46 @@
   // numeric position of 0, so any pattern is the pitch: an unsupported one is
   // refused where it is drawn, never read as heiban.
   function pitchAccentPositions(pitch) {
-    return typeof pitch?.pattern === "string" && pitch.pattern !== "" ? pitch.pattern : pitch?.position;
+    return pitchAccentParts(pitch).positions;
   }
 
-  // The [n] a pitch shows: the downstep mora, or each one for a pattern.
+  // #810: a string position may end in the word's actual pronunciation, kana
+  // after a space: 症候群 しょうこうぐん "LHHLLL ショーコーグン", or with its
+  // downstep number "3 ショーコーグン". The engine keeps only the keys of a
+  // pitch it knows and hands this string over whole, so the kana travel in
+  // it. The pitch list writes them in place of the reading, and the position
+  // counts their morae.
+  function pitchAccentParts(pitch) {
+    const pattern = typeof pitch?.pattern === "string" ? pitch.pattern : "";
+    if (pattern === "") return { positions: pitch?.position, pronunciation: "" };
+    const [, positions, pronunciation] = /^(\S+)\s+(\S.*)$/u.exec(pattern) ?? [null, pattern, ""];
+    return { positions: pronunciation !== "" && /^\d+$/u.test(positions) ? Number(positions) : positions,
+      pronunciation: pronunciation.trimEnd() };
+  }
+
+  // The kana a pitch is written in: its own pronunciation, else the reading.
+  function pitchAccentKana(reading, pitch) {
+    return pitchAccentParts(pitch).pronunciation || reading;
+  }
+
+  // The [n] a pitch shows: the downstep mora, or each one for a pattern, or
+  // each accent phrase's joined by "-".
   function pitchAccentDownstep(pitch) {
     const positions = pitchAccentPositions(pitch);
-    return String(typeof positions === "string" ? getDownstepPositions(positions) : positions);
+    if (typeof positions !== "string") return String(positions);
+    return accentPhraseDownsteps(positions)?.join("-") ?? String(getDownstepPositions(positions));
+  }
+
+  // Design → Show えい as a long vowel (#810): せんせい is usually said
+  // センセー, so an い mora straight after an え-row mora, or after one ending
+  // in a small ぇ, is written ー. An い that starts an accent phrase belongs to
+  // another word and stays; no other word boundary is known here, so 毛糸
+  // けいと lengthens too.
+  const E_ROW_MORA = /[えけげせぜてでねへべぺめれぇエケゲセゼテデネヘベペメレェ]$/u;
+  function lengthenEiMorae(morae, positions) {
+    const phraseStarts = new Set(accentPhrases(positions)?.map(({ start }) => start));
+    return morae.map((mora, index) => (mora === "い" || mora === "イ") && index > 0 && !phraseStarts.has(index)
+      && E_ROW_MORA.test(morae[index - 1]) ? "ー" : mora);
   }
 
   // The endings of the dictionary forms Yomitan's japanese-transforms.js
@@ -350,7 +427,7 @@
     if (!(classes.has("vs") && classes.has("n"))
       && DICTIONARY_FORM_ENDINGS.some(([rule, ending]) => classes.has(rule) && ending.test(expression))) return "kifuku";
     if (position === 1) return "atamadaka";
-    return position >= splitPitchAccentMorae(reading).length ? "odaka" : "nakadaka";
+    return position >= splitPitchAccentMorae(pitchAccentKana(reading, pitch)).length ? "odaka" : "nakadaka";
   }
 
   // Yomitan's getFrequencyNumbers and getFrequencyHarmonic/-Average
@@ -413,6 +490,7 @@
     const devoicePositionsSet = devoicePositions.length > 0 ? new Set(devoicePositions) : null;
     const container = documentRef.createElement("span");
     container.className = "pronunciation-text";
+    const phraseStarts = new Set(accentPhrases(pitchPositions)?.slice(1).map(({ start }) => start));
     for (let index = 0; index < morae.length; index += 1) {
       const next = index + 1;
       const mora = morae[index];
@@ -420,7 +498,8 @@
       mora1.className = "pronunciation-mora";
       mora1.dataset.position = `${index}`;
       mora1.dataset.pitch = isMoraPitchHigh(index, pitchPositions) ? "high" : "low";
-      mora1.dataset.pitchNext = isMoraPitchHigh(next, pitchPositions) ? "high" : "low";
+      mora1.dataset.pitchNext = isNextMoraPitchHigh(index, pitchPositions) ? "high" : "low";
+      if (phraseStarts.has(index)) mora1.dataset.accentPhraseStart = "true";
 
       const characterNodes = [];
       for (const character of mora) {
@@ -491,12 +570,15 @@
       svg.appendChild(node);
     };
 
+    // A line joins the morae of each accent phrase; the next phrase starts
+    // its own.
+    const phraseStarts = new Set(accentPhrases(pitchPositions)?.slice(1).map(({ start }) => start));
     const pathPoints = [];
     for (let index = 0; index < count; index += 1) {
       const highPitch = isMoraPitchHigh(index, pitchPositions);
       const x = index * 50 + 25;
       const y = highPitch ? 25 : 75;
-      if (highPitch && !isMoraPitchHigh(index + 1, pitchPositions)) {
+      if (highPitch && !isNextMoraPitchHigh(index, pitchPositions)) {
         circle("pronunciation-graph-dot-downstep1", x, y, "15");
         circle("pronunciation-graph-dot-downstep2", x, y, "5");
       } else {
@@ -505,7 +587,8 @@
       pathPoints.push(`${x} ${y}`);
     }
     path1.setAttribute("class", "pronunciation-graph-line");
-    path1.setAttribute("d", `M${pathPoints.join(" L")}`);
+    path1.setAttribute("d", pathPoints.map((point, index) =>
+      `${index === 0 || phraseStarts.has(index) ? "M" : "L"}${point}`).join(" "));
 
     pathPoints.splice(0, count - 1);
     const x = count * 50 + 25;
@@ -521,30 +604,42 @@
     return svg;
   }
 
+  // [n], or one [n] per accent phrase with "-" between them: [2]-[2]-[2].
   function createPronunciationDownstepPosition(documentRef, downstepPositions) {
-    const downsteps = typeof downstepPositions === "string" ? getDownstepPositions(downstepPositions) : downstepPositions;
-    const downstepPositionString = `${downsteps}`;
+    const downsteps = accentPhraseDownsteps(downstepPositions)
+      ?? [typeof downstepPositions === "string" ? getDownstepPositions(downstepPositions) : downstepPositions];
     const notation = documentRef.createElement("span");
     notation.className = "pronunciation-downstep-notation";
-    notation.dataset.downstepPosition = downstepPositionString;
-    for (const [className, text] of [["prefix", "["], ["number", downstepPositionString], ["suffix", "]"]]) {
-      const part = documentRef.createElement("span");
-      part.className = `pronunciation-downstep-notation-${className}`;
-      part.textContent = text;
-      notation.appendChild(part);
-    }
+    notation.dataset.downstepPosition = downsteps.join("-");
+    downsteps.forEach((downstep, index) => {
+      const parts = [["prefix", "["], ["number", `${downstep}`], ["suffix", "]"]];
+      if (index > 0) parts.unshift(["separator", "-"]);
+      for (const [className, text] of parts) {
+        const part = documentRef.createElement("span");
+        part.className = `pronunciation-downstep-notation-${className}`;
+        part.textContent = text;
+        notation.appendChild(part);
+      }
+    });
     return notation;
+  }
+
+  // A pitch's notation as text, as createPronunciationDownstepPosition
+  // writes it.
+  function pitchAccentNotation(pitch) {
+    return `[${pitchAccentDownstep(pitch).split("-").join("]-[")}]`;
   }
 
   // display-generator.js _createPronunciationPitchAccent with templates-display.html
   // "pronunciation": one pitch accent's li.pronunciation. A notation the
   // options hide is not built. data-pronunciation is its `reading [n]` label,
   // and data-pitch-category its accent group from the term's word classes and
-  // expression.
+  // expression. longEi writes the text's えい as えー.
   function createPronunciationPitchAccent(documentRef, reading, pitch,
-    { text = true, position = true, graph = false, wordClasses = [], expression = reading } = {}) {
+    { text = true, position = true, graph = false, longEi = false, wordClasses = [], expression = reading } = {}) {
     const positions = pitchAccentPositions(pitch);
-    const morae = splitPitchAccentMorae(reading);
+    const kana = splitPitchAccentMorae(pitchAccentKana(reading, pitch));
+    const morae = longEi ? lengthenEiMorae(kana, positions) : kana;
     const node = documentRef.createElement("li");
     node.className = "pronunciation";
     node.dataset.pitchAccentDownstepPosition = `${positions}`;
@@ -554,7 +649,7 @@
     if (pitch.nasal.length > 0) node.dataset.nasalMoraPosition = pitch.nasal.join(" ");
     if (pitch.devoice.length > 0) node.dataset.devoiceMoraPosition = pitch.devoice.join(" ");
     node.dataset.tagCount = "0";
-    node.dataset.pronunciation = `${reading} [${pitchAccentDownstep(pitch)}]`;
+    node.dataset.pronunciation = `${reading} ${pitchAccentNotation(pitch)}`;
     const child = (className, parent = node) => {
       const element = documentRef.createElement("span");
       element.className = className;
@@ -663,14 +758,21 @@
       if (row >= 0) forms.add(stem + okurigana.slice(0, -1) + I_ROW_KANA[row]);
     }
     for (const form of [...forms]) {
-      const codePoint = form.codePointAt(0);
-      if (DAKUTEN_KANA.includes(form[0])) forms.add(String.fromCodePoint(codePoint + 1) + form.slice(1));
-      if (HANDAKUTEN_KANA.includes(form[0])) forms.add(String.fromCodePoint(codePoint + 2) + form.slice(1));
-      if (Object.hasOwn(ZI_ZU_KANA, form[0])) forms.add(ZI_ZU_KANA[form[0]] + form.slice(1));
+      for (const voiced of rendakuForms(form)) forms.add(voiced);
     }
     for (const form of [...forms]) {
       if (SOKUON_KANA.includes(form.at(-1))) forms.add(`${form.slice(0, -1)}っ`);
     }
+    return forms;
+  }
+
+  // A reading with rendaku: its first kana voiced (か が, は ば ぱ, ち じ).
+  function rendakuForms(reading) {
+    const codePoint = reading.codePointAt(0);
+    const forms = [];
+    if (DAKUTEN_KANA.includes(reading[0])) forms.push(String.fromCodePoint(codePoint + 1) + reading.slice(1));
+    if (HANDAKUTEN_KANA.includes(reading[0])) forms.push(String.fromCodePoint(codePoint + 2) + reading.slice(1));
+    if (Object.hasOwn(ZI_ZU_KANA, reading[0])) forms.push(ZI_ZU_KANA[reading[0]] + reading.slice(1));
     return forms;
   }
 
@@ -726,10 +828,12 @@
     };
   }
 
-  // A compound and its readings as createKanjiCompounds keeps them.
+  // A compound and its readings, each with rendaku too (助太刀 すけだち, as
+  // kanjiReadingForms gives a kanji), as createKanjiCompounds keeps them.
   function parseKanjiCompound(compound, readings) {
     const characters = Array.from(compound);
-    return { characters, readings: readings.split(" ").map((reading) => {
+    const forms = readings.split(" ").flatMap((reading) => [reading, ...rendakuForms(reading)]);
+    return { characters, readings: forms.map((reading) => {
       const parts = reading.split("|");
       let start = 0;
       const shares = parts.length === 1
@@ -744,13 +848,33 @@
   // `readings`, the character readings that KANJIDIC lacks (２ ふた, not 日 にち),
   // and `compounds` (createKanjiCompounds). `adds` tells whether kanwa gives a
   // character such a reading or names a compound that starts with it.
+  // `remainderReadings` are the forms readRemainderRun reads a character by.
   function createKanwaReadings({ readings, compounds }, kanjiReadings) {
     const known = createKanjiCompounds(compounds);
+    const kanwaReadings = createKanjiReadings(readings, kanjiReadings);
+    const remainder = new Map();
     return {
-      kanjiReadings: createKanjiReadings(readings, kanjiReadings),
+      kanjiReadings: kanwaReadings,
       compounds: known.at,
       adds: (character) => Object.hasOwn(readings, character) || known.starts(character),
+      remainderReadings: (character) => {
+        let forms = remainder.get(character);
+        if (forms === undefined) {
+          forms = remainderForms(kanwaReadings(character));
+          remainder.set(character, forms);
+        }
+        return forms;
+      },
     };
+  }
+
+  // A kanji's forms without those that are only the start of a longer one, such
+  // as a kun'yomi's stem without its okurigana (明 あ of あ.かり, 浮 う of う.く),
+  // which a word's reading starts with too easily for readRemainderRun to give
+  // the rest to another kanji. An ichidan verb's stem stays (見 み of み.る).
+  function remainderForms(forms) {
+    return new Set([...forms].filter((form) => forms.has(`${form}る`)
+      || ![...forms].some((other) => other.length > form.length && other.startsWith(form))));
   }
 
   // How a run of kanji reads as `reading`: one form per character, in order.
@@ -829,6 +953,37 @@
     const split = read(0, 0);
     if (split === null) return null;
     return split.shares === AMBIGUOUS_SPLIT ? [] : [...split.shares, reading.length];
+  }
+
+  // How a run of kanji that KANJIDIC and kanwa read no split of reads (#789):
+  // each character by one of its `remainderReadings` (createKanwaReadings) but
+  // one block of characters, which takes the rest of the reading, as with
+  // jukujikun or a reading the tables lack: 景色 けしき is 景(け)色(しき) and
+  // 乳母車 うばぐるま is 乳母(うば)車(ぐるま). The shortest block that reads counts
+  // (目論見 もくろみ is 目(もく)論(ろ)見(み), not 目(もく)論見(ろみ)). readKanwaRun's
+  // result, with null after the first character of the block; null where no
+  // block reads, or more than one split with the shortest one does.
+  function readRemainderRun(characters, reading, remainderReadings) {
+    for (let length = 1; length < characters.length; length += 1) {
+      let found = null;
+      for (let start = 0; start + length <= characters.length; start += 1) {
+        const before = characters.slice(0, start);
+        const after = characters.slice(start + length);
+        for (let blockStart = 0; blockStart < reading.length; blockStart += 1) {
+          const head = readKanjiRun(before, reading.slice(0, blockStart), remainderReadings);
+          if (head === null) continue;
+          for (let blockEnd = blockStart + 1; blockEnd <= reading.length; blockEnd += 1) {
+            const tail = readKanjiRun(after, reading.slice(blockEnd), remainderReadings);
+            if (tail === null) continue;
+            if (found !== null || head.length === 0 || tail.length === 0) return null;
+            found = [...head.slice(0, -1), blockStart, ...Array(length - 1).fill(null),
+              ...tail.map((share) => blockEnd + share)];
+          }
+        }
+      }
+      if (found !== null) return found;
+    }
+    return null;
   }
 
   // readKanwaRun's best split so far, `found`, against the one that starts with
@@ -954,16 +1109,27 @@
   // (createKanwaReadings), a run that no split reads by `kanjiReadings` is read
   // again with kanwa's readings and compounds (#641): 日本 にほん is 日(に)本(ほん),
   // ２人 ふたり is ２(ふた)人(り), and a compound read as a whole keeps one ruby
-  // inside its run (今日中 きょうじゅう is 今日(きょう)中(じゅう)). A run that no split
-  // reads, such as jukujikun that kanwa does not list (景色 けしき), or that more
-  // than one does, keeps one ruby. `segments` itself where no run splits.
+  // inside its run (今日中 きょうじゅう is 今日(きょう)中(じゅう)). A run of kanji
+  // that kanwa reads only as a whole or not at all is read a third time with one
+  // block taking the rest of the reading (#789, readRemainderRun): 景色 けしき is
+  // 景(け)色(しき). A run that no split reads, or that more than one does, keeps
+  // one ruby. `segments` itself where no run splits.
   function splitKanjiRuns(segments, kanjiReadings, kanwa = null) {
     const split = segments.flatMap((segment) => {
       const characters = Array.from(segment.text);
       if (characters.length < 2 || !segment.reading) return [segment];
       const reading = toHiragana(segment.reading);
-      const bounds = readKanjiRun(characters, reading, kanjiReadings)
-        ?? (kanwa === null ? null : readKanwaRun(characters, reading, kanwa));
+      let bounds = readKanjiRun(characters, reading, kanjiReadings);
+      if (bounds === null && kanwa !== null) {
+        bounds = readKanwaRun(characters, reading, kanwa);
+        // Where kanwa reads a run of kanji only as a whole compound (文字 もじ),
+        // or not at all, a split with one block read as a whole goes further.
+        // Digits and letters keep kanwa's reading (ＣＤ-ＲＯＭ).
+        if ((bounds === null || (bounds.length > 0 && bounds.slice(1, -1).every((share) => share === null)))
+          && characters.every((character) => HAN_CHARACTER_PATTERN.test(character))) {
+          bounds = readRemainderRun(characters, reading, kanwa.remainderReadings) ?? bounds;
+        }
+      }
       if (!(bounds?.length > 0)) return [segment];
       // A segment from each share's start to the next; a compound read as a
       // whole has no share of its own after its first character.
@@ -983,7 +1149,7 @@
   // null where that is its local split (segmentFurigana): where the kana alone
   // leave more than one split, the one that reads (#459), and each run of
   // kanji read one kanji at a time (#605), by `kanwa` (createKanwaReadings) as
-  // well where KANJIDIC's readings read none (#641).
+  // well where KANJIDIC's readings read none (#641, #789).
   function kanjiFurigana(expression, reading, kanjiReadings, kanwa = null) {
     const local = distributeFurigana(expression, reading);
     const segments = local ?? distributeFurigana(expression, reading, kanjiReadings);
@@ -2230,7 +2396,7 @@
       return;
     }
     // Yomitan's Anki glossary-single template emits one element bare and
-    // several as a list.
+    // several as a list, or joined by " | " under Compact popup and Anki.
     if (items.length === 0) {
       return;
     }
@@ -2240,8 +2406,11 @@
     if (items.some((item) => isRecord(item) && item.type === "structured-content")) {
       parent.classList.add("structured-content");
     }
-    if (items.length === 1) {
-      appendStructuredValue(documentRef, parent, items[0], state, 0, ["glossary", 0]);
+    if (items.length === 1 || options.compactGlossaries === true) {
+      items.forEach((item, index) => {
+        if (index > 0) parent.append(" | ");
+        appendStructuredValue(documentRef, parent, item, state, 0, ["glossary", index]);
+      });
       markDirections(parent, "40px");
       return;
     }
@@ -2421,8 +2590,12 @@
       const style = documentRef.createElement("style");
       style.dataset.hoshidictsDictionaryStyle = dictionary;
       style.dataset.hoshidictsGeneration = String(generation);
-      if (scope) {
-        prefixDictionaryStyleRules(sheet, scope(dictionary));
+      if (scope || typeof documentRef.defaultView.CSSScopeRule !== "function") {
+        // Edge/WebView2 hosts can disable @scope. Reuse the Anki scoper so
+        // dictionary layout rules still apply, with their original specificity.
+        const selector = scope ? scope(dictionary)
+          : `:where(.gsm-hoshidicts-glossary-content[data-hoshidicts-dictionary=${documentRef.defaultView.CSS.escape(dictionary)}])`;
+        prefixDictionaryStyleRules(sheet, selector);
         style.textContent = [...sheet.cssRules].map((rule) => rule.cssText).join("\n");
       } else {
         style.textContent = [
@@ -2592,6 +2765,8 @@
     parseTagList,
     pitchAccentCategory,
     pitchAccentDownstep,
+    pitchAccentKana,
+    pitchAccentLevels,
     pitchAccentPositions,
     segmentFurigana,
     segmentizeFurigana,

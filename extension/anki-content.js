@@ -4,8 +4,15 @@
   const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 
   const FEEDBACK_PRIORITY = { info: 0, success: 1, warning: 2, error: 3 };
-  // Why a Netflix note has no sentence audio or GIF, by the reason the reader,
-  // the page or the worker reported.
+  // Why a Netflix, YouTube or Crunchyroll note has no sentence audio or GIF, by
+  // the reason the reader, the page or the worker reported. Tab capture and the
+  // line audio report these the same way on every site.
+  const RECORDING_UNAVAILABLE = {
+    grant: "Chrome has not let Hachidori record this tab yet. Click Hachidori's toolbar button once on this tab and add again, or add notes with the “Add the current popup entry to Anki” shortcut from chrome://extensions/shortcuts.",
+    "no-gif": "no GIF could be made of the line.",
+    unheard: "the line did not play through, so its audio was not recorded.",
+    unsupported: "this browser does not let extensions record a tab.",
+  };
   const NETFLIX_UNAVAILABLE = {
     "no-timeline": "Netflix's subtitle timing for this episode was not found. Reload the Netflix page; Netflix may also have changed its data.",
     image: "this episode's Japanese subtitles are images, which have no timed text.",
@@ -13,42 +20,78 @@
     failed: "Netflix's subtitle file for this episode could not be read.",
     "no-match": "the hovered subtitle matched no line in Netflix's subtitle file.",
     ambiguous: "the hovered subtitle matched more than one line in Netflix's subtitle file.",
-    grant: "Chrome has not let Hachidori record this tab yet. Click Hachidori's toolbar button once on this tab, or add notes with the “Add the current popup entry to Anki” shortcut from chrome://extensions/shortcuts; later notes in this tab will record the line.",
     silent: "the recording was silent, so no audio was attached. If the video is not muted, Netflix may be blocking capture of protected playback; turning off Chrome's “Use graphics acceleration when available” can help.",
-    "no-gif": "no GIF could be made of the line.",
-    unheard: "the line did not play through, so its audio was not recorded.",
     player: "Netflix's player controls were not found, so the line could not be replayed.",
     replay: "Netflix did not finish replaying the line.",
-    unsupported: "this browser does not let extensions record a tab.",
     linked: "this browser is linked to another Hachidori, so Netflix lines are not recorded.",
+    ...RECORDING_UNAVAILABLE,
   };
-  const netflixReason = reason => Object.hasOwn(NETFLIX_UNAVAILABLE, reason) ? NETFLIX_UNAVAILABLE[reason] : reason;
+  const YOUTUBE_UNAVAILABLE = {
+    "no-timeline": "YouTube's caption timing for this video was not found. Reload the YouTube page; YouTube may also have changed its data.",
+    live: "live streams are not supported.",
+    failed: "YouTube's caption file for this video could not be read.",
+    "no-match": "the hovered caption matched no line in YouTube's caption file.",
+    ambiguous: "the hovered caption matched more than one line in YouTube's caption file.",
+    silent: "the recording was silent, so no audio was attached. Check that the video is not muted.",
+    player: "YouTube's player was not found, so the line could not be replayed.",
+    replay: "YouTube did not finish replaying the line.",
+    ad: "an ad was playing, so the line could not be replayed.",
+    linked: "this browser is linked to another Hachidori, so YouTube lines are not recorded.",
+    ...RECORDING_UNAVAILABLE,
+  };
+  // Crunchyroll's subtitles come from a user script, such as the Script
+  // Store's Jimaku Player (crunchyroll-content.js).
+  const CRUNCHYROLL_UNAVAILABLE = {
+    "no-timeline": "no subtitle timing was found for this episode. Load its Japanese subtitles with Jimaku Player from the Script Store; a Crunchyroll page that was open before Crunchyroll mining went on needs a reload.",
+    failed: "the subtitle file for this episode could not be read.",
+    "no-match": "the hovered subtitle matched no line in the episode's subtitle file.",
+    ambiguous: "the hovered subtitle matched more than one line in the episode's subtitle file.",
+    silent: "the recording was silent, so no audio was attached. If the video is not muted, Crunchyroll may be blocking capture of protected playback; turning off Chrome's “Use graphics acceleration when available” can help.",
+    player: "Crunchyroll's video was not found, so the line could not be replayed.",
+    replay: "Crunchyroll did not finish replaying the line.",
+    linked: "this browser is linked to another Hachidori, so Crunchyroll lines are not recorded.",
+    ...RECORDING_UNAVAILABLE,
+  };
+  // The sites whose subtitle lines a note can record: the mining request's
+  // field, the controller option that records a line, the flag a linked
+  // browser's worker adds to a preflight, and the warnings' label and reasons.
+  // The first is also what a stale decision without the field reads as.
+  const VIDEO_SITES = [
+    { field: "netflix", recorder: "recordNetflixLine", linked: "netflixLinked", label: "Netflix mining",
+      reasons: NETFLIX_UNAVAILABLE },
+    { field: "youtube", recorder: "recordYouTubeLine", linked: "youtubeLinked", label: "YouTube mining",
+      reasons: YOUTUBE_UNAVAILABLE },
+    { field: "crunchyroll", recorder: "recordCrunchyrollLine", linked: "crunchyrollLinked", label: "Crunchyroll mining",
+      reasons: CRUNCHYROLL_UNAVAILABLE },
+  ];
+  const siteReason = (site, reason) => Object.hasOwn(site.reasons, reason) ? site.reasons[reason] : reason;
   const heldMedia = media => media && typeof media.filename === "string" && media.filename
     ? { token: media.token, filename: media.filename } : null;
   // `wanted` is { audio, gif }, the media the note's fields map; a warning
   // names those it is about. `outcome` collects the warnings and the
   // captureUnavailable kinds while a recording is applied.
-  function netflixLabel(wanted) {
+  function mediaLabel(wanted) {
     if (wanted.audio && wanted.gif) return "Sentence audio and GIF";
     return wanted.audio ? "Sentence audio" : "GIF";
   }
-  function markUnavailable(outcome, wanted, reason) {
-    outcome.warnings.push(`${netflixLabel(wanted)}: ${netflixReason(reason)}`);
+  function markUnavailable(site, outcome, wanted, reason) {
+    if (reason === "grant") outcome.needsGrant = true;
+    outcome.warnings.push(`${mediaLabel(wanted)}: ${siteReason(site, reason)}`);
     if (wanted.audio) outcome.captureUnavailable.push("sentence-audio");
     if (wanted.gif) outcome.captureUnavailable.push("gif");
   }
-  function applyRecordedMedia(record, outcome, wanted, recorded) {
+  function applyRecordedMedia(site, record, outcome, wanted, recorded) {
     if (wanted.audio) {
       const audio = heldMedia(recorded?.audio);
       if (audio) record.sentenceAudio = audio;
-      else markUnavailable(outcome, { audio: true }, typeof recorded?.audio?.unavailable === "string"
+      else markUnavailable(site, outcome, { audio: true }, typeof recorded?.audio?.unavailable === "string"
         ? recorded.audio.unavailable : "no audio was recorded.");
     }
     // The GIF is held under its own token, or {gif} falls back to the screenshot.
     if (wanted.gif) {
       const gif = heldMedia(recorded?.gif);
       if (gif) record.gif = gif;
-      else markUnavailable(outcome, { gif: true }, typeof recorded?.gif?.unavailable === "string"
+      else markUnavailable(site, outcome, { gif: true }, typeof recorded?.gif?.unavailable === "string"
         ? recorded.gif.unavailable : "no-gif");
     }
   }
@@ -134,11 +177,20 @@
       || (!record.terminal && !record.opensSettings && record.add.dataset.state !== "checking"
         && (record.needsCheck || (!record.decision?.canAdd && !views(record))));
   }
+  // The Template a record mines with and, for a button that renders other
+  // markers than its Template (More custom buttons), the button the worker
+  // reads them from. The worker resolves both from its own settings.
+  function target(record) {
+    return record.buttonId === undefined ? { templateId: record.templateId }
+      : { templateId: record.templateId, buttonId: record.buttonId };
+  }
+  // Records that share a target share its status and configuration key.
+  const targetKey = record => JSON.stringify([record.templateId, record.buttonId ?? null]);
   function payload(record) {
     return {
       ...record.group.getRequest(record.result),
       configKey: record.configKey,
-      templateId: record.templateId,
+      ...target(record),
     };
   }
   function decisionState(value) {
@@ -167,16 +219,17 @@
   }
   function reusableRecord(record, group, spec) {
     return record?.group === group && record.result === spec.item.result
-      && record.custom === spec.custom && record.templateId === spec.templateId;
+      && record.custom === spec.custom && record.templateId === spec.templateId && record.buttonId === spec.buttonId;
   }
   function createRecord(group, spec) {
-    const { item, binding, custom, templateId, label, add } = spec;
+    const { item, binding, custom, templateId, buttonId, label, add } = spec;
     return {
       ...item,
       binding,
       group,
       custom,
       templateId,
+      ...(buttonId === undefined ? {} : { buttonId }),
       label,
       ...(add ? { add } : {}),
       configKey: null,
@@ -226,7 +279,7 @@
         expression: record.result.term.expression,
         reading: record.result.term.reading,
       },
-      templateId: record.templateId,
+      ...target(record),
     } };
   }
   function cachedView(value) {
@@ -276,13 +329,22 @@
     // (netflix-content.js). Its options { audio, gif } name the media wanted;
     // `conceal` is passed on for the tab capture a GIF needs.
     recordNetflixLine = async () => { throw new Error("this page cannot replay Netflix lines."); },
+    // YouTube mining: the same for a YouTube caption's cue, which
+    // the same reader records (netflix-content.js).
+    recordYouTubeLine = async () => { throw new Error("this page cannot replay YouTube lines."); },
+    // Experimental Crunchyroll mining: the same for a Crunchyroll subtitle's cue.
+    recordCrunchyrollLine = async () => { throw new Error("this page cannot replay Crunchyroll lines."); },
+    // Experimental Netflix mining: takes a Netflix subtitle note's screenshot
+    // through `capture(crop)` with what Netflix draws over its video hidden,
+    // `crop` being where the video's picture is (netflix-content.js).
+    videoScreenshot = capture => capture(null),
     // Opens Settings → Anki for the profile the popup's controls act in, or
     // null where the page cannot open Settings.
     openSettings = null,
   }) {
     const owners = new Map(), bound = new WeakMap();
     let enabled = false, settingsKey = "", checks = Promise.resolve();
-    let primaryTemplateId = "default";
+    let primaryTemplateId = "default", kanjiTemplateId = "default";
     let templateIds = new Set(["default"]);
     let customButtonTemplates = new Map();
     const live = group => enabled && owners.get(group.owner) === group && !group.popup.hidden && group.isCurrent();
@@ -325,15 +387,15 @@
         if (!needsCheck(record) || record.viewChecked) continue;
         const result = await requestCachedView(record);
         if (result === null || !owns() || !boundHere(record)) continue;
-        const configKey = configKeys.get(record.templateId) ?? null;
+        const configKey = configKeys.get(targetKey(record)) ?? null;
         const checked = checkedConfigKey(configKey, result);
         if (checked.changed) {
           return {
             configKeys,
-            changed: records.filter(candidate => candidate.templateId === record.templateId),
+            changed: records.filter(candidate => targetKey(candidate) === targetKey(record)),
           };
         }
-        if (checked.configKey !== null) configKeys.set(record.templateId, checked.configKey);
+        if (checked.configKey !== null) configKeys.set(targetKey(record), checked.configKey);
         record.configKey = checked.configKey;
         applyCachedView(group, record, result);
       }
@@ -359,15 +421,15 @@
     function recordsByTemplate(records) {
       const byTemplate = new Map();
       for (const record of records) {
-        if (!byTemplate.has(record.templateId)) byTemplate.set(record.templateId, []);
-        byTemplate.get(record.templateId).push(record);
+        if (!byTemplate.has(targetKey(record))) byTemplate.set(targetKey(record), []);
+        byTemplate.get(targetKey(record)).push(record);
       }
       return byTemplate;
     }
-    async function checkTemplateRecords(group, templateId, records, configKeys, owns) {
-      const status = await send("hd_anki_status", { templateId });
+    async function checkTemplateRecords(group, key, records, configKeys, owns) {
+      const status = await send("hd_anki_status", target(records[0]));
       if (!owns()) return;
-      const cachedKey = configKeys.get(templateId) ?? null;
+      const cachedKey = configKeys.get(key) ?? null;
       if (status.available && cachedKey !== null && status.configKey !== cachedKey) {
         restartChecks(records);
         return;
@@ -394,8 +456,8 @@
         }
         if (!group.records.some(needsCheck)) return;
         const byTemplate = recordsByTemplate(group.records.filter(needsCheck));
-        for (const [templateId, records] of byTemplate) {
-          await checkTemplateRecords(group, templateId, records, cached.configKeys, owns);
+        for (const [key, records] of byTemplate) {
+          await checkTemplateRecords(group, key, records, cached.configKeys, owns);
           if (!owns()) return;
         }
       } catch (error) {
@@ -486,7 +548,12 @@
       if (record.decision?.screenshot !== true) return request;
       if (owns()) setStatus(record, "Taking the screenshot…");
       try {
-        const taken = await conceal(() => send("hd_anki_screenshot", { templateId: record.templateId }));
+        // A note from a YouTube caption asks for the video's frame (YouTube
+        // mining), and one from a Netflix subtitle for the video's picture
+        // alone, or Netflix's preview where it comes out black (Netflix mining).
+        const capture = crop => conceal(() => send("hd_anki_screenshot", { templateId: record.templateId,
+          ...(request.youtube ? { videoFrame: true } : {}), ...(crop ? { crop } : {}) }));
+        const taken = await (request.netflix ? videoScreenshot(capture) : capture(null));
         if (typeof taken?.filename !== "string" || !taken.filename) throw new Error("no screenshot was taken");
         record.screenshot = { token: taken.token, filename: taken.filename };
         return { ...request, screenshot: record.screenshot };
@@ -495,45 +562,53 @@
         return { ...request, captureUnavailable: [...(request.captureUnavailable ?? []), "screenshot"] };
       }
     }
-    // Experimental Netflix mining: the hovered subtitle line's audio and, when
-    // a {gif} field needs it, a looping GIF. The page records the line, with
-    // the reader concealed while it captures the tab. Like the screenshot,
-    // media that cannot be recorded is a warning on an otherwise ordinary
-    // note; {gif} falls back to the screenshot the submission already took.
+    const recorders = { recordNetflixLine, recordYouTubeLine, recordCrunchyrollLine };
+    // Netflix and YouTube mining: the hovered subtitle line's
+    // audio and, when a {gif} field needs it, a looping GIF. The page records
+    // the line, with the reader concealed while it captures the tab. Like the
+    // screenshot, media that cannot be recorded is a warning on an otherwise
+    // ordinary note; {gif} falls back to the screenshot the submission already took.
     //
     // `wanted` is { audio, gif }; `outcome` collects the warnings and the
     // captureUnavailable kinds while each recorded item is applied to `record`.
-    async function recordNetflixMedia(record, outcome, wanted, cue) {
+    async function recordVideoMedia(site, record, outcome, wanted, cue) {
       try {
-        const recorded = await recordNetflixLine(cue, record.templateId, { ...wanted, conceal });
-        if (typeof recorded?.unavailable === "string") markUnavailable(outcome, wanted, recorded.unavailable);
-        else applyRecordedMedia(record, outcome, wanted, recorded);
+        const recorded = await recorders[site.recorder](cue, record.templateId, { ...wanted, conceal });
+        if (typeof recorded?.unavailable === "string") markUnavailable(site, outcome, wanted, recorded.unavailable);
+        else applyRecordedMedia(site, record, outcome, wanted, recorded);
       } catch (error) {
-        markUnavailable(outcome, wanted, error.message);
+        markUnavailable(site, outcome, wanted, error.message);
       }
     }
-    async function prepareNetflixMedia(record, request, owns) {
-      record.netflixWarning = "";
+    async function prepareVideoMedia(record, request, owns) {
+      record.videoWarning = "";
       record.sentenceAudio = null;
       record.gif = null;
-      // A linked browser records nothing. Its host never sees the Netflix cue,
-      // so its preflight cannot say which media the fields map; the reader
-      // warns for any linked Netflix note, and {gif} keeps its screenshot.
-      if (record.decision?.netflixLinked === true) {
-        record.netflixWarning = `Netflix mining: ${NETFLIX_UNAVAILABLE.linked}`;
+      // A linked browser records nothing. Its host never sees the cue, so its
+      // preflight cannot say which media the fields map; the reader warns for
+      // any linked video-site note, and {gif} keeps its screenshot.
+      const linked = VIDEO_SITES.find(entry => record.decision?.[entry.linked] === true);
+      if (linked !== undefined) {
+        record.videoWarning = `${linked.label}: ${linked.reasons.linked}`;
         return request;
       }
       const wanted = { audio: record.decision?.sentenceAudio === true, gif: record.decision?.gif === true };
       if (!wanted.audio && !wanted.gif) return request;
+      const site = VIDEO_SITES.find(entry => request[entry.field] !== null && typeof request[entry.field] === "object")
+        ?? VIDEO_SITES[0];
       const outcome = { warnings: [], captureUnavailable: [...(request.captureUnavailable ?? [])] };
-      const cue = request.netflix?.cue;
+      const cue = request[site.field]?.cue;
       if (!cue) {
-        markUnavailable(outcome, wanted, request.netflix?.unavailable ?? "no-timeline");
+        markUnavailable(site, outcome, wanted, request[site.field]?.unavailable ?? "no-timeline");
       } else {
         if (owns()) setStatus(record, "Recording the line…");
-        await recordNetflixMedia(record, outcome, wanted, cue);
+        await recordVideoMedia(site, record, outcome, wanted, cue);
       }
-      record.netflixWarning = outcome.warnings.join(" ");
+      record.videoWarning = outcome.warnings.join(" ");
+      // Chrome lets Hachidori record a tab only once its toolbar button or a
+      // shortcut has been used there. Rather than add the note without its
+      // media, ask for that and let the next Add record them.
+      if (outcome.needsGrant) throw new Error(RECORDING_UNAVAILABLE.grant);
       const next = { ...request };
       if (record.sentenceAudio) next.sentenceAudio = record.sentenceAudio;
       if (record.gif) next.gif = record.gif;
@@ -548,7 +623,7 @@
       record.terminal = true;
       record.noteIds = [result.noteId];
       const label = result.state === "added" ? "Added" : "Updated";
-      const warnings = [record.screenshotWarning, record.netflixWarning, ...(result.warnings ?? [])].filter(Boolean);
+      const warnings = [record.screenshotWarning, record.videoWarning, ...(result.warnings ?? [])].filter(Boolean);
       setMiningButtonState(record, "success", `Find ${label.toLowerCase()} note in Anki`);
       setStatus(record, `${label} note ${result.noteId}. ${warnings.join(" ")}`.trim(),
         warnings.length > 0 ? "warning" : "success");
@@ -563,7 +638,7 @@
       if (request.allowDuplicate !== true) return request;
       let checkedRequest = request;
       if (checkedRequest.configKey === null) {
-        const status = await send("hd_anki_status", { templateId: record.templateId });
+        const status = await send("hd_anki_status", target(record));
         if (!status.available) throw new Error(status.error || "Anki mining is unavailable.");
         checkedRequest = { ...checkedRequest, configKey: status.configKey };
       }
@@ -594,7 +669,7 @@
         request = await addAnywayRequest(record, request, owns);
         if (request === null) return;
         const screenshotted = await prepareScreenshot(record, request, owns);
-        const prepared = await prepareNetflixMedia(record, screenshotted, owns);
+        const prepared = await prepareVideoMedia(record, screenshotted, owns);
         if (owns()) setStatus(record, "Saving to Anki…");
         writeSent = true;
         const result = await send("hd_anki_submit", { request: prepared });
@@ -620,7 +695,7 @@
           noteIds: Array.isArray(noteIds) ? noteIds : [],
           expression: record.result.term.expression,
           configKey: record.configKey,
-          templateId: record.templateId,
+          ...target(record),
         } });
         if (current(record) && Array.isArray(result?.noteIds)) {
           if (record.terminal) record.noteIds = result.noteIds;
@@ -699,7 +774,8 @@
           item,
           binding: item.actions,
           custom: false,
-          templateId: primaryTemplateId,
+          // The kanji view mines with the Template marked for kanji (#790).
+          templateId: group.request?.kind === "kanji" ? kanjiTemplateId : primaryTemplateId,
           label: "Anki",
         });
         // A renderer that shows one entry's actions in a shared toolbar names
@@ -714,6 +790,7 @@
             add,
             custom: true,
             templateId: descriptor.templateId,
+            ...(descriptor.buttonId === undefined ? {} : { buttonId: descriptor.buttonId }),
             label: descriptor.label,
           });
         }
@@ -765,8 +842,25 @@
         for (const record of group.records) if (record.control) showControls(record, false);
       }
     }
+    // The built-in Anki record of a rendered entry (`item` from bind), while it
+    // has notes to show: the one it wrote, or the duplicates it found, also
+    // when the Template allows adding another or overwriting (#555, #765).
+    function viewableRecord(owner, item) {
+      const record = owners.get(owner)?.records.find(candidate => !candidate.custom && candidate.actions === item?.actions);
+      if (!record?.add || !current(record) || record.busy || record.add.disabled) return null;
+      const noteIds = record.terminal ? record.noteIds : record.decision?.noteIds;
+      return Array.isArray(noteIds) && noteIds.length > 0 ? record : null;
+    }
     return { bind, retire,
       refresh(owner) { const group = owners.get(owner); if (group) refresh(group, true); },
+      canViewNotes: (owner, item) => viewableRecord(owner, item) !== null,
+      // Opens the entry's notes in Anki's browser; false when it has none.
+      viewNotes(owner, item) {
+        const record = viewableRecord(owner, item);
+        if (record === null) return false;
+        void browse(record);
+        return true;
+      },
       update(options, ready = true) {
         const anki = globalThis.HDReaderOptions.normaliseAnki(options.anki);
         const customButtons = globalThis.HDReaderOptions.normaliseCustomButtons(options.customButtons);
@@ -774,9 +868,11 @@
         if (key === settingsKey) return;
         settingsKey = key;
         primaryTemplateId = anki.templates[0].id;
+        kanjiTemplateId = (anki.templates.find(template => template.kanji) ?? anki.templates[0]).id;
         templateIds = new Set(anki.templates.map(template => template.id));
         customButtonTemplates = new Map(customButtons.filter(button => button.type === "anki")
-          .map(button => [button.id, { templateId: button.templateId, label: button.label }]));
+          .map(button => [button.id, { templateId: button.templateId, label: button.label,
+            ...(button.markers ? { buttonId: button.id } : {}) }]));
         enabled = ready && (anki.templates.some(template => Boolean(template.model))
           || customButtonTemplates.size > 0);
         for (const group of owners.values()) {

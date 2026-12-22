@@ -100,10 +100,12 @@ const CHECKS = [
   "the linked browser's Settings sends a ZIP that replaces the host's dictionary of that title, and the replacement answers lookups",
   "a real linked overlay keeps local preferences through host edits, disconnection, restart and Unlink and explains mining capabilities",
   "a second browser left on the default port, sharing as it does from install, moves to the relay's port in Settings and finds the host there",
+  "the linked browser releases its local engine, labels host memory, and keeps audio available after a restart",
 ];
 const LINKED_IMPORT_CHECK = CHECKS[13];
 const LINKED_OVERLAY_CHECK = CHECKS[14];
 const PORT_MISMATCH_CHECK = CHECKS[15];
+const LINKED_MEMORY_CHECK = CHECKS[16];
 const results = [];
 const diagnostics = [];
 
@@ -562,8 +564,10 @@ async function checkOverlaySharing(hostPage) {
   try {
     const id = await extensionId(overlayBrowser);
     let page = await openSettings(overlayBrowser, id, "overlay", "sharing");
-    const initial = await page.evaluate(async () =>
-      HDReaderOptions.normaliseOptions((await chrome.storage.local.get("options")).options));
+    // The overlay's worker seeds its first preferences when it starts
+    // (seedOverlayModeOptions); a write before then has no revision to build on.
+    const seeded = await until(async () => (await stored(page, ["options"])).options, "the overlay's seeded preferences");
+    const initial = await page.evaluate(options => HDReaderOptions.normaliseOptions(options), seeded);
     await writeOptions(page, { popupWidthPx: 440, popupTheme: "sunset",
       anki: { ...initial.anki, captureScreenshot: true },
       customButtons: [{
@@ -612,6 +616,8 @@ async function checkOverlaySharing(hostPage) {
     await until(async () => (await sharingStatus(page)).sharing.client.connected, "the restarted overlay link");
     const afterRestart = (await stored(page, ["options"])).options;
     const unlinked = await message(page, "hachidori-sharing", "hd_sharing_client_unlink");
+    // Unlink restores the stored state from before the link, so an overlay
+    // that had no dictionary state stored then has none now.
     const afterUnlink = await stored(page, ["options", "dictionaryState"]);
 
     // Keep the capability UI check independent of a developer's running Anki.
@@ -665,7 +671,7 @@ async function checkOverlaySharing(hostPage) {
         && hostAfterMixed.popupWidthPx === 1150 && hostAfterMixed.popupTheme === "forest"
         && stale.ok === false && stale.conflict && offline.options.popupWidthPx === 680
         && afterRestart.popupWidthPx === 680 && unlinked.ok && afterUnlink.options.popupWidthPx === 680
-        && afterUnlink.options.popupTheme === "sunset" && afterUnlink.dictionaryState.dictionaries.length === 0
+        && afterUnlink.options.popupTheme === "sunset" && (afterUnlink.dictionaryState?.dictionaries ?? []).length === 0
         && afterUnlink.options.anki.captureScreenshot === true && screenshot.disabled && !screenshot.checked
         && afterUnlink.options.customButtons[0]?.id === "local-link"
         && afterUnlink.options.customLinks[0]?.label === "Local link"
@@ -771,7 +777,7 @@ try {
   // uses the port under Advanced. #648: the second browser is still on the
   // default port with sharing on, so the person moves it to the relay's port
   // in Settings, which looks again there; then the startup page looks again.
-  const startup = await startupPage(clientBrowser, clientId, "client-startup");
+  let startup = await startupPage(clientBrowser, clientId, "client-startup");
   const portPage = await openSettings(clientBrowser, clientId, "client-port", "sharing");
   const waitForFound = prefix => portPage.waitForFunction(text => document.getElementById("sharing-client-found").textContent.startsWith(text),
     { timeout: 15_000, polling: 100 }, prefix);
@@ -865,6 +871,35 @@ try {
     const { measureSharingLookups } = await import("../benchmark/sharing-latency.mjs");
     await measureSharingLookups(clientPage, clientBrowser, relay.serverPath, process.env.HACHIDORI_SHARING_BENCHMARK);
   }
+
+  // CDP reports the actual dedicated engine worker, independently of the
+  // host's forwarded hd_status/hd_memory replies shown in Settings.
+  const localEngines = async browser => {
+    const session = await browser.target().createCDPSession();
+    try {
+      const { targetInfos } = await session.send("Target.getTargets");
+      return targetInfos.filter(target => /\/engine-worker(?:-idbfs|-local)?\.js$/u.test(target.url));
+    } finally { await session.detach(); }
+  };
+  await until(async () => (await localEngines(clientBrowser)).length === 0, "the linked browser to release its engine", 30_000);
+  await showSection(clientPage, "advanced");
+  await clientPage.waitForFunction(() => document.getElementById("memory-total").textContent.startsWith("Host engine memory:"));
+  const hostMemory = await message(clientPage, "hoshidicts-offscreen", "hd_memory");
+  await clientPage.evaluate(() => { document.getElementById("memory-total").parentElement.id = "linked-memory-evidence"; });
+  await screenshot(clientPage, "sharing-host-memory.png", { section: "advanced", element: "linked-memory-evidence" });
+  await clientBrowser.close();
+  clientBrowser = await launch(CLIENT_PROFILE);
+  // Later mining checks use this page as their sender and screenshot surface.
+  startup = await clientBrowser.newPage();
+  watch(startup, "client-startup-restarted");
+  await startup.goto(`chrome-extension://${clientId}/startup.html`, { waitUntil: "domcontentloaded" });
+  clientPage = await openSettings(clientBrowser, clientId, "client-restarted", "sharing");
+  await until(async () => (await sharingStatus(clientPage)).sharing?.client?.connected, "the restarted linked browser to reconnect", 30_000);
+  const restartedLookup = await lookup(clientPage);
+  const localVoices = await message(clientPage, "hachidori-audio", "hd_audio_voices");
+  check(LINKED_MEMORY_CHECK, hostMemory.ok && hostMemory.memorySource === "host" && hostMemory.dictionaries.length > 0
+    && restartedLookup.ok && localVoices.ok && (await localEngines(clientBrowser)).length === 0,
+  JSON.stringify({ hostMemory, restartedLookup: restartedLookup.ok, localVoices }));
 
   const baseRevision = mirror.options?.revision ?? 0;
   const written = await message(clientPage, "hoshidicts-worker", "hd_options_write", { baseRevision, options: { scanLength: 7 } });
@@ -1008,10 +1043,10 @@ try {
       centre: [...context.getImageData(Math.floor(bitmap.width / 2), Math.floor(bitmap.height / 2), 1, 1).data],
     };
   }, screenshotData);
-  // The configuration cache is valid for two seconds. Let it expire so this
-  // status call must ask the now-unavailable host endpoint.
-  await new Promise(resolveWait => setTimeout(resolveWait, 2200));
+  // A live check discovers disconnection and retires the cached metadata, so
+  // status retries discovery through the host rather than the client's Anki.
   hostAnki.state.online = false;
+  const unavailableCheck = await message(startup, "hachidori-anki", "hd_anki_preflight", { request });
   const unavailableAnki = await message(startup, "hachidori-anki", "hd_anki_status");
   hostAnki.state.online = true;
   const hostActions = hostAnki.state.calls.map(call => call.action);
@@ -1048,6 +1083,7 @@ try {
       && !browseCalls.some(call => call.action === "findNotes" && call.params.query.startsWith("nid:"))
       && stale?.ok === false && /dictionary generation changed/iu.test(stale.error)
       && addsBeforeStale === 1 && addsAfterStale === addsBeforeStale
+      && unavailableCheck?.ok === false && /AnkiConnect returned HTTP 503/u.test(unavailableCheck.error)
       && unavailableAnki?.ok === true && unavailableAnki.available === false
       && /AnkiConnect returned HTTP 503/u.test(unavailableAnki.error)
       && hostAnki.state.calls.every(call => call.key === "host-secret")
@@ -1069,6 +1105,7 @@ try {
       browsed,
       browseCalls,
       stale: { ok: stale?.ok, error: stale?.error, addsBeforeStale, addsAfterStale },
+      unavailableCheck,
       unavailableAnki,
       hostActions,
       hostKeys: [...new Set(hostAnki.state.calls.map(call => call.key))],
@@ -1161,8 +1198,9 @@ try {
     return reply?.sharing?.network?.active === false && reply.sharing.clients.length === 0 ? reply.sharing : null;
   }, "the relay to close the network", 15_000);
   const cleanup = await message(clientPage, "hachidori-sharing", "hd_sharing_client_unlink");
-  // The relay must have survived the swap back: this computer still finds the host through it.
-  const stillThere = await message(clientPage, "hachidori-sharing", "hd_sharing_client_probe", { address: "" });
+  // The relay must survive the swap back. Use its test address explicitly:
+  // this client restarted while hosting was off, so its host has the default port.
+  const stillThere = await message(clientPage, "hachidori-sharing", "hd_sharing_client_probe", { address: ADDRESS });
   check(CHECKS[9],
     networkOn?.ok === true && hostNetwork.enabled === true
       && shown.status === "Sharing through Anki, on this computer and the network."
@@ -1175,7 +1213,7 @@ try {
       && cleanup?.ok === true && stillThere?.ok === true && relay.exitCode === null,
     JSON.stringify({ networkOn: networkOn?.ok, hostNetwork, shown, remoteLinked, remoteLookup: { ok: remoteLookup?.ok, error: remoteLookup?.error, first: remoteLookup?.results?.[0]?.deinflected },
       remoteClients, remoteStatus, networkOff: networkOff?.ok, dropped, hostAfterOff: { network: hostAfterOff.network, connected: hostAfterOff.connected, clients: hostAfterOff.clients.length },
-      cleanup: cleanup?.ok, stillThere: stillThere?.ok, relayExit: relay.exitCode }));
+      cleanup: cleanup?.ok, stillThere, relayExit: relay.exitCode }));
 
   const localText = "私語,しご,local personal entry preserved across sharing\n";
   const localBase = await message(clientPage, "hoshidicts-worker", "hd_custom_read");

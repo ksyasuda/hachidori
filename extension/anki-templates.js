@@ -6,7 +6,7 @@ const CORE_MARKERS = ["expression", "reading", "character", "onyomi", "kunyomi",
   "definition", "glossary", "glossary-brief", "glossary-no-dictionary", "glossary-plain", "glossary-plain-no-dictionary",
   "glossary-first", "glossary-first-brief", "glossary-first-no-dictionary", "main-definition", "jpmn-primary-definition",
   "conjugation", "part-of-speech", "phonetic-transcriptions", "tags", "popup-selection-text", "search-query", "document-title",
-  "url", "url-plain",
+  "url", "url-plain", "miscInfo",
   "sentence", "sentence-furigana", "sentence-furigana-plain", "cloze-prefix", "cloze-body", "cloze-suffix",
   "frequency", "frequencies", "frequency-harmonic-rank", "frequency-harmonic-occurrence", "frequency-average-rank",
   "frequency-average-occurrence", "pitch", "pitch-position", "pitch-accent-positions", "pitch-categories",
@@ -42,6 +42,7 @@ const MARKER_DESCRIPTIONS = {
   "popup-selection-text": "Text selected inside the lookup popup",
   "search-query": "Text used for the lookup",
   "document-title": "Title of the source page",
+  miscInfo: "Video title and YouTube channel, or Netflix title and episode; otherwise the source page title",
   url: "Link to the source page",
   "url-plain": "Address of the source page as plain text",
   sentence: "Source sentence with the matched text emphasized",
@@ -65,8 +66,8 @@ const MARKER_DESCRIPTIONS = {
   "pitch-accent-graphs-jj": "Japanese pitch accent SVG graphs with kana labels (Jidoujisho style)",
   audio: "Selected pronunciation audio",
   screenshot: "Screenshot of the source page",
-  "sentence-audio": "Netflix subtitle line's audio (experimental)",
-  gif: "Netflix subtitle line's animated GIF, otherwise the page screenshot (experimental)",
+  "sentence-audio": "Netflix, YouTube or Crunchyroll subtitle line's audio",
+  gif: "Netflix, YouTube or Crunchyroll subtitle line's animation in the selected format, otherwise the page screenshot",
 };
 const DYNAMIC_MARKER_OPTIONS = [
   ["single-glossary-DICTIONARY", "Definitions from one dictionary; replace DICTIONARY with its marker name"],
@@ -90,15 +91,11 @@ export const ANKI_MARKER_REQUIREMENTS = Object.freeze({
     .map(marker => [marker, "pitchAccent"])),
   ...Object.fromEntries(["character", "onyomi", "kunyomi", "stroke-count"].map(marker => [marker, "characterView"])),
 });
-// Markers of an experimental feature, by the flag that lists them in Settings.
-// They stay valid with the flag off, so a saved template still renders.
-const EXPERIMENTAL_MARKERS = new Map([["sentence-audio", "netflixMining"], ["gif", "netflixMining"]]);
 export const ANKI_TEMPLATE_MARKER_OPTIONS = Object.freeze([
   ...CORE_MARKERS.map(marker => Object.freeze({
     marker,
     value: `{${marker}}`,
     description: MARKER_DESCRIPTIONS[marker],
-    ...(EXPERIMENTAL_MARKERS.has(marker) ? { experimental: EXPERIMENTAL_MARKERS.get(marker) } : {}),
   })),
   ...[...MARKER_ALIASES].map(([marker, canonical]) => Object.freeze({
     marker,
@@ -111,7 +108,7 @@ export const ANKI_TEMPLATE_MARKER_OPTIONS = Object.freeze([
     description,
   })),
 ]);
-const MARKERS = new Set([...CORE_MARKERS, ...MARKER_ALIASES.keys()]);
+const MARKERS = new Set([...CORE_MARKERS.map(marker => marker.toLowerCase()), ...MARKER_ALIASES.keys()]);
 const DYNAMIC_PREFIXES = ["single-glossary-", "single-frequency-"];
 const MARKER_PATTERN = /\{([^{}]+)\}/gu;
 const BREAK_PATTERN = /<br\s*\/?>/giu;
@@ -208,7 +205,7 @@ export function ankiTemplateMarkerNames(template) {
 export function ankiCaptureRequirements(templates) {
   const markers = new Set(Object.values(templates).flatMap(template => ankiTemplateMarkerNames(template.value)));
   return {
-    // {gif} falls back to the screenshot's <img> off Netflix and on failure,
+    // {gif} falls back to the screenshot's <img> off a subtitle line and on failure,
     // so a mapped {gif} needs the viewport screenshot taken as well.
     includeScreenshot: markers.has("screenshot") || markers.has("gif"),
     includeSentenceAudio: markers.has("sentence-audio"),
@@ -278,6 +275,28 @@ export function ankiPresetCoreMapped(fieldTemplates, family) {
   return values.has(expression) && values.has(reading)
     && (values.has(definition) || values.has(glossary))
     && values.has(table.sentence ?? table.Sentence);
+}
+
+// More custom buttons: an Anki button that renders other markers than its
+// Template, as { [Template marker]: marker }, so { expression: "reading" }
+// writes the reading wherever the Template writes {expression}. A marker the
+// substitution introduces is checked as the Template's own are.
+export function substituteAnkiMarkers(resolved, substitutions) {
+  if (!substitutions) return resolved;
+  const substitute = value => value.replace(MARKER_PATTERN, (match, name) => {
+    const lower = name.toLowerCase();
+    const key = Object.hasOwn(substitutions, lower) ? lower : MARKER_ALIASES.get(lower);
+    return key !== undefined && Object.hasOwn(substitutions, key) ? `{${substitutions[key]}}` : match;
+  });
+  const templates = Object.fromEntries(Object.entries(resolved.templates)
+    .map(([field, template]) => [field, { ...template, value: substitute(template.value) }]));
+  const errors = [...resolved.errors];
+  for (const [field, template] of Object.entries(templates)) {
+    for (const error of ankiTemplateErrors(template.value).map(text => `Field “${field}”: ${text}`)) {
+      if (!errors.includes(error)) errors.push(error);
+    }
+  }
+  return { ...resolved, templates, errors };
 }
 
 export function resolveAnkiTemplates(config, fields) {

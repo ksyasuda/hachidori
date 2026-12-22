@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "../extension/reader-options.js";
-import { createAnkiWorkerService } from "../extension/anki-worker.js";
+import { createAnkiWorkerService, profileTemplateKey } from "../extension/anki-worker.js";
 import { buildAnkiFields } from "../extension/anki-values.js";
 import { AnkiTransportError } from "../extension/anki.js";
 
@@ -27,6 +27,8 @@ wav.writeUInt16LE(16, 34);
 wav.write("data", 36, "ascii");
 wav.writeUInt32LE(2, 40);
 const AUDIO_DATA = wav.toString("base64");
+// How a line's MP3 begins: an MPEG-1 Layer III frame header, mono at 64 kbit/s.
+const SENTENCE_AUDIO_DATA = Buffer.from([0xff, 0xfb, 0x50, 0xc4, 0, 0, 0, 0]).toString("base64");
 // A minimal GIF89a byte string; the worker checks the base64 "R0lG" prefix.
 const GIF_DATA = Buffer.from("GIF89a\u0001\u0000\u0001\u0000\u0000\u0000\u0000;", "latin1").toString("base64");
 
@@ -56,12 +58,14 @@ function testIndex(resolve = async () => []) {
   };
 }
 
+// Cross-model and overwrite policies retain the checked media/enrichment path.
+// anki-performance.test.mjs covers the native same-model add and its wire budget.
 function fixture(firstAudio = false, overwrite = false, { audioSources } = {}) {
   const calls = [], audioRequests = [], renders = [];
   const mediaFiles = new Set();
   let fields = overwrite ? { Front: "猫", Audio: `pronunciation[sound:${AUDIO_FILENAME}]` } : undefined;
   let generation = 3, changeDuringCheck = false, audioUnavailable = false, deferSpeech = false, deferAllSpeech = false;
-  const options = globalThis.HDReaderOptions.normaliseOptions({ ...(audioSources && { audioSources }), anki: { model: "Basic", deck: "Default",
+  const options = globalThis.HDReaderOptions.normaliseOptions({ ...(audioSources && { audioSources }), anki: { duplicateScope: "all", model: "Basic", deck: "Default",
     duplicateBehavior: overwrite ? "overwrite" : "prevent",
     fieldTemplates: { Front: { value: firstAudio ? "{expression}{audio}" : "{expression}", overwriteMode: "overwrite" },
       Audio: { value: overwrite ? "pronunciation{audio}" : "{audio}", overwriteMode: "overwrite" } } } });
@@ -157,6 +161,19 @@ test("Smaller Anki cards is part of the checked configuration and reaches every 
   const compact = f.renders.slice(before);
   assert.equal(compact.length, 2, "the note and its deferred pronunciation update both render");
   assert.ok(compact.every(message => message.compactGlossary === true));
+});
+
+test("Compact popup and Anki is part of the checked configuration and reaches the note's renders (#673)", async () => {
+  const f = fixture();
+  f.request.configKey = (await f.service.status()).configKey;
+  await f.service.preflight(f.request);
+  f.options.glossaryLayoutMode = "compact-popup-anki";
+  await assert.rejects(f.service.submit(f.request), /configuration changed/u);
+  assert.ok(f.renders.length > 0 && f.renders.every(message => message.compactGlossaries === false));
+  const before = f.renders.length;
+  f.request.configKey = (await f.service.status()).configKey;
+  assert.equal((await f.service.submit(f.request)).state, "added");
+  assert.ok(f.renders.slice(before).every(message => message.compactGlossaries === true));
 });
 
 test("first-field audio is resolved before duplicate checking and its exact prepared bytes are reused after add", async () => {
@@ -313,6 +330,7 @@ function dictionaryMediaFixture({
   ],
   existing = [],
   overwrite = false,
+  duplicateScope = "all",
 } = {}) {
   const calls = [];
   const files = new Set(existing);
@@ -324,6 +342,7 @@ function dictionaryMediaFixture({
   let duplicateRace = false;
   const options = globalThis.HDReaderOptions.normaliseOptions({ audioSources: [], anki: {
     model: "Basic",
+    duplicateScope,
     deck: "Default",
     duplicateBehavior: overwrite ? "overwrite" : "prevent",
     fieldTemplates: {
@@ -336,6 +355,10 @@ function dictionaryMediaFixture({
       models: ["Basic"], decks: ["Default"], errors: [] }),
     async invoke(action, params) {
       calls.push({ action, params });
+      if (action === "multi") return Promise.all(params.actions.map(async entry => {
+        try { return { result: await this.invoke(entry.action, entry.params), error: null }; }
+        catch (error) { return { result: null, error: error.message }; }
+      }));
       if (action === "canAddNotesWithErrorDetail") return [{
         canAdd: !overwrite,
         error: overwrite ? "cannot create note because it is a duplicate" : null,
@@ -438,17 +461,20 @@ test("dictionary PNG and SVG bytes are confirmed before addNote and every writte
   }
 });
 
-test("dictionary media store failure cannot create a note with a missing reference", async () => {
-  const f = dictionaryMediaFixture({ items: [
-    { dictionary: "Fixture", path: "media/picture.png", filename: IMAGE_FILENAME },
-  ] });
-  f.fail(IMAGE_FILENAME);
-  f.request.configKey = (await f.service.status()).configKey;
-  await assert.rejects(f.service.submit(f.request), /media folder is read-only/u);
-  assert.equal(f.calls.some(call => call.action === "addNote" || call.action === "updateNoteFields"), false);
-  assert.equal(f.files.has(IMAGE_FILENAME), false);
-  assert.deepEqual(f.calls.filter(call => ["getMediaFilesNames", "hd_media", "storeMediaFile"].includes(call.action))
-    .map(call => call.action), ["getMediaFilesNames", "hd_media", "storeMediaFile", "getMediaFilesNames"]);
+test("dictionary media store failure cannot create a note with a missing reference", async t => {
+  for (const duplicateScope of ["all", "model"]) await t.test(duplicateScope, async () => {
+    const f = dictionaryMediaFixture({ duplicateScope, items: [
+      { dictionary: "Fixture", path: "media/picture.png", filename: IMAGE_FILENAME },
+    ] });
+    f.fail(IMAGE_FILENAME);
+    f.request.configKey = (await f.service.status()).configKey;
+    await assert.rejects(f.service.submit(f.request), /media folder is read-only/u);
+    assert.equal(f.calls.some(call => call.action === "addNote" || call.action === "updateNoteFields"), false);
+    assert.equal(f.files.has(IMAGE_FILENAME), false);
+    assert.deepEqual(f.calls.filter(call => ["getMediaFilesNames", "hd_media", "storeMediaFile"].includes(call.action))
+      .map(call => call.action), duplicateScope === "all"
+      ? ["getMediaFilesNames", "hd_media", "storeMediaFile", "getMediaFilesNames"] : ["hd_media", "storeMediaFile"]);
+  });
 });
 
 test("dictionary media store failure cannot update an existing note with a missing reference", async () => {
@@ -524,7 +550,7 @@ test("a mining screenshot is held until the note is written, then stored under i
   let check = { canAdd: true };
   const notes = new Map();
   let fields = null;
-  const options = globalThis.HDReaderOptions.normaliseOptions({ anki: { model: "Basic", deck: "Default", apiKey: "local-key",
+  const options = globalThis.HDReaderOptions.normaliseOptions({ anki: { duplicateScope: "all", model: "Basic", deck: "Default", apiKey: "local-key",
     fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
       Audio: { value: "{screenshot}", overwriteMode: "overwrite" } } } });
   const gateway = { discover: async () => ({ connected: true, model: "Basic", fields: ["Front", "Audio"],
@@ -562,8 +588,9 @@ test("a mining screenshot is held until the note is written, then stored under i
     documentTitle: "Test", dictionaryAliases: {}, frequencyDictionaries: [] };
 
   // Capturing stores nothing: the picture waits for a note that is going ahead.
-  const taken = await service.screenshot(async () => "data:image/jpeg;base64,c2hvdA==");
-  assert.match(taken.filename, /^hachidori-screenshot-[0-9a-f-]{36}\.jpg$/u);
+  const avifData = Buffer.from("\0\0\0\x1cftypavif").toString("base64");
+  const taken = await service.screenshot(async () => `data:image/avif;base64,${avifData}`);
+  assert.match(taken.filename, /^hachidori-screenshot-[0-9a-f-]{36}\.avif$/u);
   assert.match(taken.token, /^[0-9a-f-]{36}$/u);
   assert.equal(uploads.length, 0);
 
@@ -571,7 +598,7 @@ test("a mining screenshot is held until the note is written, then stored under i
   const added = await service.submit({ ...request, configKey: status.configKey, screenshot: taken });
   assert.equal(added.state, "added");
   assert.deepEqual(added.warnings, []);
-  assert.deepEqual(uploads, [{ filename: taken.filename, data: "c2hvdA==", deleteExisting: false, apiKey: "local-key" }]);
+  assert.deepEqual(uploads, [{ filename: taken.filename, data: avifData, deleteExisting: false, apiKey: "local-key" }]);
   assert.equal(notes.get(12).Audio, `<img src="${taken.filename}">`);
 
   // A picture that is no longer the pending one, and a refused upload, are both
@@ -585,6 +612,7 @@ test("a mining screenshot is held until the note is written, then stored under i
 
   refuse = true;
   const retaken = await service.screenshot(async () => "data:image/jpeg;base64,c2hvdA==");
+  assert.match(retaken.filename, /^hachidori-screenshot-[0-9a-f-]{36}\.jpg$/u);
   const refused = await service.submit({ ...request, term: { ...request.term, expression: "鳥" },
     configKey: status.configKey, screenshot: retaken });
   assert.equal(refused.state, "added");
@@ -682,8 +710,8 @@ test("pronunciation enrichment keeps a failed or replaced screenshot unavailable
     let fields = overwrite ? { Front: "猫", Back: "preserved" } : undefined;
     const updates = [];
     const mediaFiles = new Set();
-    const options = globalThis.HDReaderOptions.normaliseOptions({ anki: { model: "Basic",
-      duplicateBehavior: overwrite ? "overwrite" : "prevent", duplicateScope: "model",
+    const options = globalThis.HDReaderOptions.normaliseOptions({ anki: { duplicateScope: "all", model: "Basic",
+      duplicateBehavior: overwrite ? "overwrite" : "prevent",
       fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
         Back: { value: `${overwrite ? "preserved" : ""}{screenshot}{audio}`, overwriteMode: "overwrite" } } } });
     const gateway = { discover: async () => ({ connected: true, model: "Basic", fields: ["Front", "Back"],
@@ -822,12 +850,12 @@ test("a sentence furigana template segments the text around the match with the h
     scanLength: 12, options: { frequencyDictionary: "F", frequencyOrder: "auto", personalDictionary: true } });
 });
 
-test("a recorded Netflix line is held until the note is written and stored as its own WAV, beside the screenshot", async () => {
+test("a recorded Netflix line is held until the note is written and stored as its own MP3, beside the screenshot", async () => {
   const uploads = [], deletions = [];
   let refuse = false, duplicate = false, lostReply = false, check = { canAdd: true }, fields = null;
   const options = globalThis.HDReaderOptions.normaliseOptions({
     experimental: { ...globalThis.HDReaderOptions.DEFAULT_OPTIONS.experimental, netflixMining: true },
-    anki: { model: "Basic", deck: "Default", fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
+    anki: { duplicateScope: "all", model: "Basic", deck: "Default", fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
       Back: { value: "{screenshot}{sentence-audio}", overwriteMode: "overwrite" } } } });
   const gateway = { discover: async () => ({ connected: true, model: "Basic", fields: ["Front", "Back"],
     models: ["Basic"], decks: ["Default"], errors: [] }),
@@ -846,7 +874,7 @@ test("a recorded Netflix line is held until the note is written and stored as it
         fields: Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, { value }])) }];
       if (action !== "storeMediaFile") throw new Error(`Unexpected ${action}`);
       uploads.push(params.filename);
-      if (refuse && params.filename.endsWith(".wav")) throw new Error("media folder is read-only");
+      if (refuse && params.filename.endsWith(".mp3")) throw new Error("media folder is read-only");
       return params.filename;
     } };
   const service = createAnkiWorkerService({ gateway, readOptions: async () => options,
@@ -859,11 +887,14 @@ test("a recorded Netflix line is held until the note is written and stored as it
     documentTitle: "Netflix", dictionaryAliases: {}, frequencyDictionaries: [],
     netflix: { cue: { movieId: "81000001", startMs: 1000, endMs: 3500 } } };
   const { configKey } = await service.status();
-  const SENTENCE_AUDIO = /^hachidori-sentence-audio-[0-9a-f-]{36}\.wav$/u;
+  const SENTENCE_AUDIO = /^hachidori-sentence-audio-[0-9a-f-]{36}\.mp3$/u;
 
-  // Holding stores nothing; only a WAV is held.
-  await assert.rejects(service.sentenceAudio("bm90IHdhdg==", "default"), /no WAV audio/u);
-  const held = await service.sentenceAudio(AUDIO_DATA, "default");
+  // Holding stores nothing; only an MP3 is held, not the WAV a line used to be.
+  await assert.rejects(service.sentenceAudio("bm90IG1wMw==", "default"), /no MP3 or Opus audio/u);
+  await assert.rejects(service.sentenceAudio(AUDIO_DATA, "default"), /no MP3 or Opus audio/u);
+  const opus = Buffer.concat([Buffer.from("OggS"), Buffer.alloc(24), Buffer.from("OpusHead"), Buffer.alloc(32)]).toString("base64");
+  assert.match((await service.sentenceAudio(opus, "default")).filename, /\.opus$/u);
+  const held = await service.sentenceAudio(SENTENCE_AUDIO_DATA, "default");
   assert.match(held.filename, SENTENCE_AUDIO);
   assert.equal(uploads.length, 0);
   const picture = await service.screenshot(async () => "data:image/jpeg;base64,c2hvdA==");
@@ -879,7 +910,7 @@ test("a recorded Netflix line is held until the note is written and stored as it
   assert.match(stale.warnings.join(" "), /Sentence audio: the recorded line was replaced/u);
   assert.equal(fields.Back, "");
   refuse = true;
-  const refusedLine = await service.sentenceAudio(AUDIO_DATA, "default");
+  const refusedLine = await service.sentenceAudio(SENTENCE_AUDIO_DATA, "default");
   const refused = await service.submit({ ...request, term: { ...request.term, expression: "鳥" }, configKey,
     sentenceAudio: refusedLine });
   assert.equal(refused.state, "added");
@@ -892,35 +923,35 @@ test("a recorded Netflix line is held until the note is written and stored as it
   // A definitive no-write releases the held line; a definitively refused write
   // deletes the stored one; an uncertain write keeps it.
   check = { canAdd: false, error: "cannot create note because it is a duplicate" };
-  const duplicateLine = await service.sentenceAudio(AUDIO_DATA, "default");
+  const duplicateLine = await service.sentenceAudio(SENTENCE_AUDIO_DATA, "default");
   assert.equal((await service.submit({ ...request, configKey, sentenceAudio: duplicateLine })).state, "duplicate");
   check = { canAdd: true };
   assert.match((await service.submit({ ...request, configKey, sentenceAudio: duplicateLine })).warnings.join(" "),
     /recorded line was replaced/u);
   duplicate = true;
-  const rejectedLine = await service.sentenceAudio(AUDIO_DATA, "default");
+  const rejectedLine = await service.sentenceAudio(SENTENCE_AUDIO_DATA, "default");
   assert.equal((await service.submit({ ...request, term: { ...request.term, expression: "馬" }, configKey,
     sentenceAudio: rejectedLine })).state, "duplicate");
   assert.deepEqual(deletions, [rejectedLine.filename]);
   duplicate = false;
   deletions.length = 0;
   lostReply = true;
-  const uncertainLine = await service.sentenceAudio(AUDIO_DATA, "default");
+  const uncertainLine = await service.sentenceAudio(SENTENCE_AUDIO_DATA, "default");
   assert.equal((await service.submit({ ...request, configKey, sentenceAudio: uncertainLine })).state, "uncertain");
   assert.equal(uploads.at(-1), uncertainLine.filename);
   assert.deepEqual(deletions, [], "an uncertain write must retain its uploaded line");
   lostReply = false;
 
   // An abandoned submission releases its own line only.
-  const abandoned = await service.sentenceAudio(AUDIO_DATA, "default");
+  const abandoned = await service.sentenceAudio(SENTENCE_AUDIO_DATA, "default");
   assert.deepEqual(service.discardScreenshot({ token: "someone-else" }), { discarded: true });
   service.discardScreenshot({ token: abandoned.token });
   assert.match((await service.submit({ ...request, term: { ...request.term, expression: "牛" }, configKey,
     sentenceAudio: abandoned })).warnings.join(" "), /recorded line was replaced/u);
 
-  await assert.rejects(service.sentenceAudio(AUDIO_DATA, "deleted"), /no longer available/u);
+  await assert.rejects(service.sentenceAudio(SENTENCE_AUDIO_DATA, "deleted"), /no longer available/u);
   options.experimental.netflixMining = false;
-  await assert.rejects(service.sentenceAudio(AUDIO_DATA, "default"), /turned off in Settings/u);
+  await assert.rejects(service.sentenceAudio(SENTENCE_AUDIO_DATA, "default"), /turned off in Settings/u);
 });
 
 test("a recorded Netflix GIF is held, stored under its own name, and falls back to the screenshot", async () => {
@@ -928,7 +959,7 @@ test("a recorded Netflix GIF is held, stored under its own name, and falls back 
   let refuse = false, duplicate = false, fields = null;
   const options = globalThis.HDReaderOptions.normaliseOptions({
     experimental: { ...globalThis.HDReaderOptions.DEFAULT_OPTIONS.experimental, netflixMining: true },
-    anki: { model: "Basic", deck: "Default", fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
+    anki: { duplicateScope: "all", model: "Basic", deck: "Default", fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
       // {gif} renders the GIF when present, otherwise the screenshot's <img>.
       Back: { value: "{gif}", overwriteMode: "overwrite" } } } });
   const gateway = { discover: async () => ({ connected: true, model: "Basic", fields: ["Front", "Back"],
@@ -964,6 +995,10 @@ test("a recorded Netflix GIF is held, stored under its own name, and falls back 
 
   // Only a GIF is held; its filename is distinct from the WAV and the picture.
   await assert.rejects(service.gifImage("bm90IGdpZg==", "default"), /no GIF/u);
+  for (const [format, header] of [["webp", "RIFF0000WEBP"], ["avif", "0000ftypavis"]]) {
+    assert.match((await service.gifImage(Buffer.from(header).toString("base64"), "default")).filename,
+      new RegExp(`\\.${format}$`, "u"));
+  }
   const held = await service.gifImage(GIF_DATA, "default");
   assert.match(held.filename, GIF);
   assert.equal(uploads.length, 0);
@@ -1018,7 +1053,7 @@ test("pronunciation enrichment keeps a refused or replaced GIF out of its field,
     const mediaFiles = new Set();
     const options = globalThis.HDReaderOptions.normaliseOptions({
       experimental: { ...globalThis.HDReaderOptions.DEFAULT_OPTIONS.experimental, netflixMining: true },
-      anki: { model: "Basic", fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
+      anki: { duplicateScope: "all", model: "Basic", fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
         Back: { value: "{gif}{audio}", overwriteMode: "overwrite" } } } });
     const gateway = { discover: async () => ({ connected: true, model: "Basic", fields: ["Front", "Back"],
       models: ["Basic"], decks: ["Default"], errors: [] }), async invoke(action, params) {
@@ -1056,4 +1091,60 @@ test("pronunciation enrichment keeps a refused or replaced GIF out of its field,
     if (outcome === "stored") assert.deepEqual(result.warnings, []);
     else assert.match(result.warnings.join(" "), /GIF: /u);
   });
+});
+
+// #770: Mine as kana. The worker reads the button's substitutions from its
+// own settings; a request cannot supply them, and a button that lost them is
+// unavailable rather than mining with its Template alone.
+test("a custom Anki button's marker substitutions apply to its Template's fields, from the worker's own settings", async () => {
+  const base = globalThis.HDReaderOptions.DEFAULT_ANKI_TEMPLATE;
+  let options = globalThis.HDReaderOptions.normaliseOptions({
+    anki: { url: "http://127.0.0.1:8765", apiKey: "", templates: [
+      { ...base, id: "default", name: "Word", model: "Word", deck: "Words", duplicateBehavior: "new", duplicateScope: "deck",
+        fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
+          Back: { value: "{reading}", overwriteMode: "overwrite" } } }] },
+    customButtons: [{ id: "kana", type: "anki", label: "Mine as kana", templateId: "default",
+      markers: { expression: "reading" } }],
+  });
+  const writes = [];
+  const gateway = {
+    async discover(config) { return { connected: true, model: config.model, models: [config.model],
+      decks: [config.deck], fields: ["Front", "Back"], errors: [] }; },
+    async invoke(action, params) {
+      if (action === "canAddNotesWithErrorDetail") return [{ canAdd: true, error: null }];
+      if (action === "findNotes") return [];
+      if (action === "addNote") { writes.push(params.note.fields); return 100 + writes.length; }
+      if (action === "notesInfo") return params.notes.map(noteId => ({ noteId, modelName: "Word",
+        fields: Object.fromEntries(Object.entries(writes[noteId - 101]).map(([field, value]) => [field, { value }])) }));
+      throw new Error(`Unexpected ${action}`);
+    },
+  };
+  // The word index holds the note Anki has for 拗れる, keyed by its {expression}.
+  const service = createAnkiWorkerService({ gateway, readOptions: async () => options,
+    duplicateIndex: testIndex(async (_config, expression) => (expression === "拗れる" ? [55] : [])),
+    readDictionaries: async () => [],
+    engine: async () => ({ generation: 9, ready: true, loading: false }),
+    offscreen: async message => ({ fields: await buildAnkiFields(message.request, message.templates,
+      { audio: message.audio }), media: [] }),
+  });
+  const request = (templateId, configKey) => ({ templateId, configKey,
+    term: { expression: "拗れる", reading: "こじれる" }, sentence: "話が拗れる。", generation: 9,
+    trace: [], matched: "拗れる", matchOffset: 2, popupSelectionText: "", searchQuery: "拗れる",
+    documentTitle: "Test", dictionaryAliases: {}, frequencyDictionaries: [], markers: { expression: "sentence" } });
+  const kana = profileTemplateKey(undefined, "default", "kana");
+  const plain = await service.status("default");
+  const status = await service.status(kana);
+  assert.equal(status.available, true);
+  assert.notEqual(status.configKey, plain.configKey, "the button's configuration is its own");
+  // The index answers for the Template's {expression}; the button writes the
+  // reading, which Anki's own search finds no note for.
+  assert.deepEqual((await service.preflight(request("default", plain.configKey))).noteIds, [55]);
+  const kanaDecision = await service.preflight(request(kana, status.configKey));
+  assert.equal(kanaDecision.state, "addable");
+  assert.equal(kanaDecision.noteIds ?? undefined, undefined);
+  assert.equal((await service.submit(request(kana, status.configKey))).state, "added");
+  assert.equal((await service.submit(request("default", plain.configKey))).state, "added");
+  assert.deepEqual(writes, [{ Front: "こじれる", Back: "こじれる" }, { Front: "拗れる", Back: "こじれる" }]);
+  options = { ...options, customButtons: [{ id: "kana", type: "anki", label: "Mine as kana", templateId: "default" }] };
+  await assert.rejects(service.status(kana), /no longer available/u);
 });

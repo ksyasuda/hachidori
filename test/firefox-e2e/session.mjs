@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { ANKI_ADDON_URL } from "../../extension/anki-addon.js";
 import { RECOMMENDED_DICTIONARIES as CATALOGUE } from "../../extension/recommended-dictionaries.js";
 import { makeAudioWav, RECOMMENDED_FIXTURE_METADATA } from "../make-fixture.mjs";
 import { diagnostics, fatal, keepProfiles, report } from "./harness.mjs";
@@ -24,7 +25,7 @@ const HERE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const EXTENSION = process.env.HACHIDORI_FIREFOX_EXTENSION || resolve(HERE, "tmp/firefox-extension");
 const FIREFOX = process.env.HACHIDORI_FIREFOX;
 const PUPPETEER = process.env.HACHIDORI_PUPPETEER;
-const GECKO_ID = "hachidori@bee-san";
+const GECKO_ID = "{b39ca224-e554-498d-8d8b-b2a5ad2f7a13}";
 // Pinned so extension URLs are known before the add-on is installed.
 const UUID = "5a1d4c2e-8f3b-4e6a-9c7d-0b1e2f3a4b5c";
 const ORIGIN = `moz-extension://${UUID}`;
@@ -143,9 +144,10 @@ async function answerIntercepted(session, event) {
 }
 
 // The catalogue's archives, which the engine downloads in place of the
-// publishers' real ones.
+// publishers' real ones, and the pinned Relay add-on, which sharing.mjs answers
+// from HACHIDORI_ANKI_ADDON when it is set; otherwise it comes from GitHub.
 function interceptedUrls() {
-  return RECOMMENDED.flatMap(entry => [entry.downloadUrl, entry.indexUrl]);
+  return [...RECOMMENDED.flatMap(entry => [entry.downloadUrl, entry.indexUrl]), ANKI_ADDON_URL];
 }
 
 // Headless Firefox cannot show a Save dialog. A stand-in file picker in the
@@ -214,6 +216,9 @@ async function launchFirefox(profile) {
       "extensions.webextensions.keepUuidOnUninstall": true,
       // permissions.request() for userScripts and clipboardRead is granted without a prompt.
       "extensions.webextOptionalPermissionPrompts": false,
+      // about:addons opens on the Extensions list. Without a remembered
+      // category Firefox opens Recommendations, which has no installed add-ons.
+      "extensions.ui.lastCategory": "addons://list/extension",
       "browser.download.dir": downloadDir,
       "browser.download.folderList": 2,
       "browser.download.useDownloadDir": true,

@@ -111,6 +111,12 @@ presentation updates are optional.
 `createLookupActions` shares the personal dictionary editor and custom link/Anki
 buttons with Default; the renderer supplies prefill, form placement and optional
 custom-button layout. Core still binds mining to the returned actions container.
+With More custom buttons, it also makes action and script buttons
+(`.gsm-hoshidicts-custom-action-button`, `.gsm-hoshidicts-custom-script-button`),
+whose presses reach core through the `onCustomActionClick` option a renderer
+passes on unchanged, and marks a button with a chosen icon with
+`data-custom-button-icon`. Core hides an action button whose action has nothing
+to act on in its row, such as View notes on a word not in Anki.
 
 - Render calls receive structured lookup results and the current request context.
   Never scrape Default DOM. Core owns cancellation, navigation and action engines.
@@ -163,6 +169,7 @@ The keys are the renderer-owned controls, tagged `data-design-setting` in
 `showPitchAccentFurigana`, `pitchAccentFuriganaDictionary`, `pitchAccentFuriganaStyle`,
 `showPitchAccentColors`, `showPitchAccentBadge`, `showPitchAccentDictionaryNames`,
 `showPitchAccentText`, `showPitchAccentPosition`, `showPitchAccentGraph`,
+`pitchAccentLongEi`,
 `hidePopupGrammarTags`, `showCompactDefinitionSummary`,
 `compactDefinitionSummaryCount`, `compactDefinitionSummaryDictionary` and
 `customButtons`. Core applies Theme, Width, Height, Scale, Highlight the word on
@@ -339,8 +346,9 @@ dictionary (`data-dictionary` on it or an ancestor, else
 descendants when it holds several or none, where a row takes the direction of
 whatever text comes first. Outside Japanese core ignores its character
 clicks and hides the clicked-character dictionary, and a theme that does not
-declare `presentation` shows the stored headword while Design hides the
-pack's display settings. Every vendored theme declares both directions;
+declare `presentation` shows the stored headword, while Settings → Advanced
+shows the pack's *{Language} display* card with a note instead of its
+settings (docs/languages.md 16.3). Every vendored theme declares both directions;
 Plain, which shows no headword, declares `presentation: false`.
 
 ## Content and stylesheet ownership

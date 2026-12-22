@@ -14,7 +14,8 @@ const SEPARATOR = '" | " / ""';
 // nested rule outranks a plain list selector (0,2,2).
 const JITENDEX_STYLES = `ul[data-sc-content="sense-groups"] { list-style-type: "＊"; }
 li[data-sc-content="sense"] { padding-left: 0.25em; & ul[data-sc-content="glossary"] { list-style-type: none; padding-left: 0.25em; } }
-ul[data-sc-content="glossary"] { list-style-type: disc; }`;
+ul[data-sc-content="glossary"] { list-style-type: disc; }
+span[data-sc-class="tag"] { border-radius: 0.3em; font-size: 0.8em; font-weight: bold; margin-right: 0.5em; padding: 0.2em 0.3em; vertical-align: text-bottom; }`;
 const marked = (tag, content, data) => ({ tag, data: { content: data }, content });
 const sense = (mark, glosses, example) => ({ tag: "li", data: { content: "sense" }, style: { listStyleType: `"${mark}"` },
   content: [marked("ul", glosses.map(gloss => ({ tag: "li", content: gloss })), "glossary"),
@@ -81,6 +82,25 @@ export async function checkCompactGlossaries(browser) {
     const structuredStart = () => page.evaluate(() => shadowQuery('ul[data-sc-content="sense-groups"]').getBoundingClientRect().top
       - shadowQuery(".gsm-hoshidicts-glossary-card:last-child").getBoundingClientRect().top);
     const before = await heights();
+    // Edge/WebView2 can expose Chromium without @scope. The same sanitized
+    // dictionary CSS must still apply, with nested selectors kept local.
+    await page.evaluate(styles => {
+      const supported = window.CSSScopeRule;
+      Object.defineProperty(window, "CSSScopeRule", { configurable: true, value: undefined });
+      HDGlossary.applyDictionaryStyles(document, document.querySelector("#host").shadowRoot, 2,
+        [{ dictionary: "Jitendex", styles }]);
+      Object.defineProperty(window, "CSSScopeRule", { configurable: true, value: supported });
+    }, JITENDEX_STYLES);
+    assert.deepEqual(await heights(), before, "dictionary layout is identical without @scope");
+    assert.equal(await page.evaluate(() => getComputedStyle(shadowQuery('ul[data-sc-content="sense-groups"]')).listStyleType), '"＊"');
+    await page.screenshot({ path: fileURLToPath(new URL("tmp/ci/jitendex-scope-fallback.png", import.meta.url)) });
+    // #783: a tag pill stays inside its line, so stacked pills do not touch
+    // even where a CJK font's tall content area would fill an inline span.
+    const pill = await page.evaluate(() => {
+      const tag = shadowQuery('span[data-sc-class="tag"]');
+      return { height: tag.getBoundingClientRect().height, line: Number.parseFloat(getComputedStyle(tag.parentElement).lineHeight) };
+    });
+    assert.ok(pill.height < pill.line - 2, `a Jitendex tag pill fills its line: ${JSON.stringify(pill)}`);
     const start = await structuredStart();
     await page.evaluate(() => setLayout("compact"));
     const compact = await heights();

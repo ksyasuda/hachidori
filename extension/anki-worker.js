@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { createAnkiMiningService } from "./anki-mining.js";
+import { createAnkiMiningService, nativeDuplicateCheck } from "./anki-mining.js";
 import { enrichAnkiNote } from "./anki-enrichment.js";
-import { createAnkiMediaStore } from "./anki-media.js";
+import { attachAnkiAddMedia, createAnkiMediaStore } from "./anki-media.js";
 import { ankiTemplateMarkerNames } from "./anki-templates.js";
+import { buildAnkiFields } from "./anki-values.js";
 import { ankiLanguageConfig } from "./anki-setup.js";
 import {
   MAX_LINKED_SCREENSHOT_BYTES, decodedBase64Length,
@@ -17,6 +18,9 @@ async function releaseCapturedMedia({ writeResources, invoke }) {
 }
 
 const SENTENCE_FURIGANA_MARKERS = new Set(["sentence-furigana", "sentence-furigana-plain"]);
+// The switch a recorded line's media need: Netflix mining's unless the YouTube
+// service (background-video.js) names YouTube mining's.
+const NETFLIX_MINING = { enabled: options => options.experimental.netflixMining === true, label: "Netflix mining" };
 
 // Media the reader captures for one mining action. Each kind is held under its
 // own token until the note is written, then stored inside the queued write.
@@ -32,21 +36,25 @@ const CAPTURED_MEDIA = {
     replaced: "the recorded GIF was replaced before this note was saved." },
 };
 
-// A Template of a named profile (docs/languages.md 5.4). Once the records have
-// profiles, background-anki.js gives the mining service this key in place of
-// the Template id, so its caches and configuration digests belong to the
-// profile; a plain id is the single-profile shape. Ids hold no control
-// characters, so the key cannot be mistaken for one.
+// A Template of a named profile (docs/languages.md 5.4), and the custom Anki
+// button whose marker substitutions it renders with (More custom buttons).
+// Once the records have profiles, or for such a button, background-anki.js
+// gives the mining service this key in place of the Template id, so its
+// caches and configuration digests belong to the profile and the button; a
+// plain id is the single-profile shape. Ids hold no control characters, so the
+// key cannot be mistaken for one.
 const PROFILE_TEMPLATE_SEPARATOR = "\u0000";
 
-export function profileTemplateKey(profileId, templateId) {
-  return `${PROFILE_TEMPLATE_SEPARATOR}${profileId}${PROFILE_TEMPLATE_SEPARATOR}${templateId ?? ""}`;
+export function profileTemplateKey(profileId, templateId, buttonId = undefined) {
+  return `${PROFILE_TEMPLATE_SEPARATOR}${profileId ?? ""}${PROFILE_TEMPLATE_SEPARATOR}${templateId ?? ""}`
+    + (buttonId === undefined ? "" : `${PROFILE_TEMPLATE_SEPARATOR}${buttonId}`);
 }
 
-export function profileTemplateTarget(key) {
+function profileTemplateTarget(key) {
   if (typeof key !== "string" || !key.startsWith(PROFILE_TEMPLATE_SEPARATOR)) return { profileId: undefined, templateId: key };
-  const [, profileId, templateId] = key.split(PROFILE_TEMPLATE_SEPARATOR);
-  return { profileId, templateId: templateId === "" ? undefined : templateId };
+  const [, profileId, templateId, buttonId] = key.split(PROFILE_TEMPLATE_SEPARATOR);
+  return { profileId: profileId === "" ? undefined : profileId, templateId: templateId === "" ? undefined : templateId,
+    buttonId };
 }
 
 // The profile a mining request is for: its Template key's, or the one a
@@ -55,12 +63,19 @@ function requestProfile(request) {
   return profileTemplateTarget(request?.templateId).profileId ?? request?.profileId;
 }
 
+// Present only when Word highlighting names note types, so a Template's
+// checked configuration stays as it was without them.
+const wordStatusNoteTypes = options => (options.wordHighlightNoteTypes.length
+  ? { wordStatusNoteTypes: options.wordHighlightNoteTypes } : {});
+
 export function createAnkiWorkerService({
   gateway,
   readOptions,
   // `readProfile(profileId)` is the profile's `{ language, packSettings }` once
-  // the records have profiles, else null (docs/languages.md 12).
+  // the records have profiles, else null (docs/languages.md 12);
+  // `readOptionsAndProfile` gives both from one read where it can.
   readProfile = async () => null,
+  readOptionsAndProfile = async profileId => Promise.all([readOptions(profileId), readProfile(profileId)]),
   readDictionaries,
   engine,
   offscreen,
@@ -134,6 +149,7 @@ export function createAnkiWorkerService({
     const segments = await sentenceSegments(request, templates, profile);
     return offscreen({ type: "hd_anki_fields", request: segments ? { ...request, sentenceSegments: segments } : request,
       templates, audio, dictionaryPaths: resources.dictionaryPaths, compactGlossary: resources.compactGlossary === true,
+      compactGlossaries: resources.compactGlossaries === true,
       // The note builder writes the profile's language (docs/languages.md 12).
       ...(profile === null ? {} : { profile }) });
   };
@@ -148,7 +164,7 @@ export function createAnkiWorkerService({
   // duplicate decisions have been made. A refused upload is a warning, and the
   // fields that referenced the media are emptied so the note never points at
   // a file Anki does not have.
-  async function storePendingMedia(kind, { request, appliedFields, invoke }) {
+  function takePendingMedia(kind, { request, appliedFields }) {
     const { requestKey, label, reference: referenceFor, replaced } = CAPTURED_MEDIA[kind];
     const filename = request[requestKey]?.filename;
     if (typeof filename !== "string" || filename === "") return {};
@@ -176,6 +192,14 @@ export function createAnkiWorkerService({
       return without(replaced);
     }
     if (!isLinkedSubmission(request)) pendingMedia[kind] = null;
+    return { filename, pending, without };
+  }
+
+  async function storePendingMedia(kind, context) {
+    const taken = takePendingMedia(kind, context);
+    if (!taken.pending) return taken;
+    const { filename, pending, without } = taken;
+    const { invoke } = context;
     try {
       const stored = await invoke("storeMediaFile", { filename, data: pending.data, deleteExisting: false }, 30_000);
       if (stored !== filename) throw new Error("Anki stored it under a different filename.");
@@ -215,14 +239,56 @@ export function createAnkiWorkerService({
     return screenshot;
   }
 
+  async function prepareAdd(context) {
+    const { request, config, note, resources, resolved, invoke } = context;
+    const warnings = [], files = [], captured = {};
+    // Only ordinary non-first-field audio reaches this path. Resolve it once
+    // and put it in the original note, avoiding a second field mutation.
+    const audioTemplates = Object.fromEntries(Object.entries(resolved.templates)
+      .filter(([, template]) => ankiTemplateMarkerNames(template.value).includes("audio")));
+    if (Object.keys(audioTemplates).length && config.audioSources.length) {
+      try {
+        const file = await audio(request, config);
+        const built = await render(request, audioTemplates, `[sound:${file.filename}]`, resources);
+        Object.assign(note.fields, built.fields);
+        resources.media.push(...built.media);
+        files.push({ ...file, type: "audio", kind: "pronunciation" });
+      } catch (error) { warnings.push(`Pronunciation: ${error.message}`); }
+    }
+    for (const [kind, specification] of Object.entries(CAPTURED_MEDIA)) {
+      const taken = takePendingMedia(kind, context);
+      if (taken.warning) warnings.push(taken.warning);
+      if (!taken.pending) continue;
+      captured[specification.resourceKey] = taken.filename;
+      files.push({ filename: taken.filename, data: taken.pending.data,
+        type: kind === "sentence-audio" ? "audio" : "picture", kind: specification.label });
+    }
+    try {
+      const media = new Map(resources.media.map(item => [item.filename, item]));
+      const referenced = [...media.values()].filter(item => Object.values(note.fields).some(value => value.includes(item.filename)));
+      files.push(...await Promise.all(referenced.map(async item => ({
+        filename: item.filename, data: await dictionaryMedia(item, request.generation),
+        type: "picture", kind: "dictionary image", required: true,
+      }))));
+      await currentGeneration(request);
+      warnings.push(...await attachAnkiAddMedia(note, files, invoke));
+    } catch (error) {
+      await releaseCapturedMedia({ writeResources: captured, invoke });
+      throw error;
+    }
+    return { warnings, ...captured };
+  }
+
   // Audio in the first field is part of Anki's duplicate identity. A
   // failed/stale selection must not turn that identity into text-only.
   // Browser speech is audible work, so preflight verifies only that the
   // active capture can record it and defers the exact duplicate identity
   // until the user submits.
   // SubMiner measures pronunciation as soon as the note is written. Include
-  // it in that write instead of racing its media enrichment with ours.
+  // it in that write instead of racing its media enrichment with ours. A
+  // direct add already does (prepareAdd).
   async function prepareWriteAudio(request, current, resources, preflight) {
+    if (nativeDuplicateCheck(current)) return;
     const first = current.resolved.templates[current.discovery.fields[0]];
     const firstFieldAudio = ankiTemplateMarkerNames(first.value).includes("audio");
     const wanted = firstFieldAudio || (!preflight && current.config.prepareAudioBeforeWrite
@@ -247,34 +313,55 @@ export function createAnkiWorkerService({
 
   const mining = createAnkiMiningService({ gateway,
     readConfig: async key => {
-      const { profileId, templateId } = profileTemplateTarget(key);
-      const [options, profile] = await Promise.all([readOptions(profileId), readProfile(profileId)]);
+      const { profileId, templateId, buttonId } = profileTemplateTarget(key);
+      const [options, profile] = await readOptionsAndProfile(profileId);
       const template = globalThis.HDReaderOptions.ankiTemplateConfig(options.anki, templateId);
       if (template === null) return null;
+      // The button's substitutions as saved here: a button since removed,
+      // moved to another Template or left without them is unavailable rather
+      // than mining with its Template alone.
+      const button = buttonId === undefined ? null
+        : options.customButtons.find(candidate => candidate.id === buttonId && candidate.type === "anki");
+      if (buttonId !== undefined && (button?.templateId !== templateId || !button.markers)) return null;
       return {
         ...inLanguage(template, profile),
+        ...(button === null ? {} : { markerSubstitutions: button.markers }),
         audioSources: options.audioSources.filter(source => source.enabled),
         prepareAudioBeforeWrite: await gateway.isSubminerEndpoint?.(template.url) === true,
-        // Part of the checked configuration, so toggling Smaller Anki cards
-        // between a preflight and Add refuses the stale Add.
+        // Part of the checked configuration, so toggling Smaller Anki cards or
+        // Compact popup and Anki between a preflight and Add refuses the stale Add.
         compactGlossary: options.smallerAnkiCards === true,
-        // Likewise for the experimental Netflix mining switch, which decides
-        // whether a Netflix request gets its sentence audio.
+        compactGlossaries: options.glossaryLayoutMode === "compact-popup-anki",
+        // Likewise for the Netflix and YouTube mining switches,
+        // which decide whether a request from the site gets its sentence audio.
         netflixMining: options.experimental.netflixMining === true,
+        youtubeMining: options.youtubeMining === true,
+        crunchyrollMining: options.experimental.crunchyrollMining === true,
         // And for the profile's language, which decides how the note is written.
         ...(profile === null ? {} : { profile }),
+        // Word highlighting's note types (#700), so a confirmed write also
+        // reaches the word-status snapshot that reads them.
+        ...wordStatusNoteTypes(options),
       };
     },
     buildFields: async (request, current, { preflight = false } = {}) => {
       if (!Number.isSafeInteger(request?.generation) || request.generation < 0
           || typeof request.term?.expression !== "string" || !request.term.expression
           || typeof request.term.reading !== "string") throw new Error("Mining requires a current dictionary result.");
-      await currentGeneration(request);
-      const dictionaries = await readDictionaries(requestProfile(request));
-      const resources = { dictionaryPaths: Object.fromEntries(dictionaries.filter(item => item.enabled !== false)
-        .map(item => [item.title, item.path])), compactGlossary: current.config.compactGlossary === true,
+      const resources = { dictionaryPaths: {}, compactGlossary: current.config.compactGlossary === true,
+        compactGlossaries: current.config.compactGlossaries === true,
         audioPrepared: false, audio: null, deferDuplicateCheck: false,
         ...(current.config.profile ? { profile: current.config.profile } : {}) };
+      if (preflight && Object.values(current.resolved.templates).length === 1
+          && /^\{expression\}$/iu.test(current.resolved.templates[current.discovery.fields[0]]?.value ?? "")) {
+        // No offscreen document, dictionary reads or engine wake-up just to
+        // ask Anki about a word already supplied by this lookup.
+        return { ...resources, fields: await buildAnkiFields(request, current.resolved.templates, {}), media: [] };
+      }
+      await currentGeneration(request);
+      const dictionaries = await readDictionaries(requestProfile(request));
+      resources.dictionaryPaths = Object.fromEntries(dictionaries.filter(item => item.enabled !== false)
+        .map(item => [item.title, item.path]));
       await prepareWriteAudio(request, current, resources, preflight);
       const pronunciation = resources.audio ? `[sound:${resources.audio.filename}]`
         : resources.deferDuplicateCheck ? "[sound:hachidori_pending_speech.wav]" : "";
@@ -282,6 +369,7 @@ export function createAnkiWorkerService({
       return { ...resources, ...built };
     },
     beforeWrite: prepareWrite,
+    prepareAdd,
     beforeMutation: ({ request }) => currentGeneration(request),
     preflightExtra: async ({ request, prepared, applied }) => {
       if (!linkedClientPreflights.has(request)) return {};
@@ -333,50 +421,58 @@ export function createAnkiWorkerService({
     // Capture retries can complete out of order. Only the latest request may
     // publish its bytes, even if a newer picture has already been consumed.
     if (screenshotRequestToken !== token) throw new Error("A newer capture replaced this screenshot request.");
-    const prefix = "data:image/jpeg;base64,";
-    const data = typeof dataUrl === "string" && dataUrl.startsWith(prefix)
-      ? dataUrl.slice(prefix.length) : "";
+    const format = typeof dataUrl === "string" ? /^data:image\/(jpeg|avif);base64,/u.exec(dataUrl) : null;
+    const data = format ? dataUrl.slice(format[0].length) : "";
     const byteLength = decodedBase64Length(data);
     if (byteLength === null || byteLength > MAX_LINKED_SCREENSHOT_BYTES) {
       throw new Error("This page produced no screenshot or exceeded the 6 MiB screenshot limit.");
     }
-    pendingMedia.screenshot = { token, filename: `hachidori-screenshot-${crypto.randomUUID()}.jpg`, data };
+    const extension = format[1] === "avif" ? "avif" : "jpg";
+    pendingMedia.screenshot = { token, filename: `hachidori-screenshot-${crypto.randomUUID()}.${extension}`, data };
     return { token: pendingMedia.screenshot.token, filename: pendingMedia.screenshot.filename };
   }
 
-  // Experimental Netflix mining: the WAV of the subtitle line the reader just
-  // had replayed and recorded. Like the screenshot it is held here and stored
-  // only inside the note's write.
-  async function sentenceAudio(data, key) {
+  // Netflix and YouTube mining: the MP3 of the subtitle line the
+  // reader just cut or had recorded (sentence-audio.js). Like the screenshot it
+  // is held here and stored only inside the note's write. `feature` is the
+  // site's switch. In base64 an MP3 frame's sync, eleven set bits, is a "/"
+  // and then "+" or "/".
+  async function sentenceAudio(data, key, feature = NETFLIX_MINING) {
     const { profileId, templateId } = profileTemplateTarget(key);
     const options = await readOptions(profileId);
-    if (options.experimental.netflixMining !== true) throw new Error("Netflix mining is turned off in Settings.");
+    if (!feature.enabled(options)) throw new Error(`${feature.label} is turned off in Settings.`);
     if (globalThis.HDReaderOptions.ankiTemplateConfig(options.anki, templateId) === null) {
       throw new Error("The selected Anki Template is no longer available.");
     }
-    if (decodedBase64Length(data) === null || !data.startsWith("UklG")) {
-      throw new Error("The recording produced no WAV audio.");
+    const valid = decodedBase64Length(data) !== null;
+    const opus = valid && data.startsWith("T2dnUw") && atob(data.slice(0, 88)).includes("OpusHead");
+    if (!valid || (!opus && !/^\/[+/]/u.test(data))) {
+      throw new Error("The recording produced no MP3 or Opus audio.");
     }
-    const held = { token: crypto.randomUUID(), filename: `hachidori-sentence-audio-${crypto.randomUUID()}.wav`, data };
+    const held = { token: crypto.randomUUID(), filename: `hachidori-sentence-audio-${crypto.randomUUID()}.${opus ? "opus" : "mp3"}`, data };
     pendingMedia["sentence-audio"] = held;
     return { token: held.token, filename: held.filename };
   }
 
-  // Experimental Netflix mining: the animated GIF of the subtitle line the
-  // reader just had replayed and recorded. Held here and stored only inside
-  // the note's write, exactly like the screenshot and the WAV.
-  async function gifImage(data, key) {
+  // Netflix and YouTube mining: the animated GIF of the subtitle
+  // line the reader just had replayed and recorded. Held here and stored only
+  // inside the note's write, exactly like the screenshot and the sentence audio.
+  async function gifImage(data, key, feature = NETFLIX_MINING) {
     const { profileId, templateId } = profileTemplateTarget(key);
     const options = await readOptions(profileId);
-    if (options.experimental.netflixMining !== true) throw new Error("Netflix mining is turned off in Settings.");
+    if (!feature.enabled(options)) throw new Error(`${feature.label} is turned off in Settings.`);
     if (globalThis.HDReaderOptions.ankiTemplateConfig(options.anki, templateId) === null) {
       throw new Error("The selected Anki Template is no longer available.");
     }
-    // GIF87a/GIF89a both base64-encode to the "R0lG" prefix.
-    if (decodedBase64Length(data) === null || !data.startsWith("R0lG")) {
-      throw new Error("The recording produced no GIF image.");
+    const header = decodedBase64Length(data) === null ? "" : atob(data.slice(0, 44));
+    let format;
+    if (header.startsWith("GIF8")) format = "gif";
+    else if (header.startsWith("RIFF") && header.slice(8, 12) === "WEBP") format = "webp";
+    else if (header.slice(4, 8) === "ftyp" && ["avif", "avis"].includes(header.slice(8, 12))) format = "avif";
+    if (!format) {
+      throw new Error("The recording produced no GIF, WebP or AVIF image.");
     }
-    const held = { token: crypto.randomUUID(), filename: `hachidori-gif-${crypto.randomUUID()}.gif`, data };
+    const held = { token: crypto.randomUUID(), filename: `hachidori-gif-${crypto.randomUUID()}.${format}`, data };
     pendingMedia.gif = held;
     return { token: held.token, filename: held.filename };
   }
@@ -505,7 +601,7 @@ export function createAnkiWorkerService({
     screenshot, discardScreenshot, sentenceAudio, gifImage, async maturity(request) {
     try {
       const profileId = requestProfile(request);
-      const [options, profile] = await Promise.all([readOptions(profileId), readProfile(profileId)]);
+      const [options, profile] = await readOptionsAndProfile(profileId);
       return { mature: options.definitionBlurAnkiMature === true
         && await duplicateIndex.has(inLanguage(options.anki, profile), request?.term?.expression) };
     } catch {
@@ -522,7 +618,7 @@ export function createAnkiWorkerService({
         throw new Error("Word status requires an array of headwords.");
       }
       const profileId = requestProfile(request);
-      const [options, profile] = await Promise.all([readOptions(profileId), readProfile(profileId)]);
-      return duplicateIndex.statuses(inLanguage(options.anki, profile), headwords);
+      const [options, profile] = await readOptionsAndProfile(profileId);
+      return duplicateIndex.statuses({ ...inLanguage(options.anki, profile), ...wordStatusNoteTypes(options) }, headwords);
     } };
 }

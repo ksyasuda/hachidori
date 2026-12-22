@@ -507,7 +507,7 @@ test("switching after a retired lookup applies saved actions to the next rendere
 // Colours (popupThemeVariant) is core too: a host attribute for every renderer,
 // shown for a theme whose catalogue entry lists colour variants.
 const CORE_DESIGN_SETTINGS = ["popupTheme", "popupThemeVariant", "popupWidthPx", "popupHeightPx", "popupScalePercent",
-  "sourceHighlightEnabled", "customPopupCss", "customPopupJavascript", "customLinks"];
+  "sourceHighlightEnabled", "customPopupCss", "customLinks"];
 const designResult = { matched: "食べた", deinflected: "食べる", preprocessorSteps: 0,
   trace: [{ name: "-た", description: "past" }],
   term: { expression: "食べる", reading: "たべる", rules: "v1", score: 0,
@@ -517,7 +517,9 @@ const designResult = { matched: "食べた", deinflected: "食べる", preproces
     ],
     pitches: [
       { dictionary: "NHK", pitches: [{ position: 2, pattern: "", nasal: [], devoice: [] }], transcriptions: [] },
-      { dictionary: "Daijirin", pitches: [{ position: 0, pattern: "", nasal: [], devoice: [] }], transcriptions: [] },
+      // The second has えい in a pronunciation of its own, for Show えい as a long vowel.
+      { dictionary: "Daijirin", pitches: [{ position: 0, pattern: "", nasal: [], devoice: [] },
+        { position: 0, pattern: "LHHH タベイル", nasal: [], devoice: [] }], transcriptions: [] },
     ],
     glossaries: [
       { dictionary: "JMdict", glossary: JSON.stringify(["to eat", "to have a meal"]), definitionTags: "v1 vt", termTags: "common" },
@@ -539,7 +541,8 @@ const DESIGN_FLIPS = [
   ["showPitchAccentFurigana", false], ["pitchAccentFuriganaDictionary", "Daijirin"],
   ["pitchAccentFuriganaStyle", "overline"],
   ["showPitchAccentBadge", false], ["showPitchAccentDictionaryNames", false], ["showPitchAccentText", false],
-  ["showPitchAccentPosition", false], ["showPitchAccentGraph", true], ["hidePopupGrammarTags", false],
+  ["showPitchAccentPosition", false], ["showPitchAccentGraph", true], ["pitchAccentLongEi", true],
+  ["hidePopupGrammarTags", false],
   ["showCompactDefinitionSummary", true],
   ["compactDefinitionSummaryCount", 1, { showCompactDefinitionSummary: true }],
   ["compactDefinitionSummaryDictionary", "Example", { showCompactDefinitionSummary: true }],

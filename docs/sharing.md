@@ -151,8 +151,9 @@ After linking, the page reloads, and from then on:
   storage, so the popup, Settings and toolbar read exactly what they read before;
 - this browser's own dictionary state, settings, personal source, update
   schedule, lookup counts and marked words are kept aside untouched, and its
-  engine keeps reading and committing them, so no local dictionary file is ever
-  removed;
+  engine finishes already admitted work against them before releasing its
+  worker and heap. No local dictionary file is removed. A browser started while
+  linked skips engine startup; local audio and clipboard access still work;
 - Anki Settings discovery and existing-setup checks, cache-only View readiness,
   availability, preflight, generation validation, duplicate checks, writes and browsing use the host's
   AnkiConnect URL, API key and selected Template. The linked browser never falls
@@ -165,7 +166,11 @@ After linking, the page reloads, and from then on:
   older reading browsers. A current host applies a legacy flat Anki write only
   to the first Template and applies a legacy custom-link write without removing
   custom Anki buttons. It rejects rich Template or custom-button writes from a
-  client that did not advertise v2;
+  client that did not advertise v2. More custom buttons' button kinds, icons
+  and marker substitutions, and mining with a button's substitutions, need a
+  host advertising `linked-buttons-v1`; a v2 client's custom-button write
+  keeps the host's buttons and fields it does not know
+  ([custom buttons](custom-buttons-and-templates.md#mining-and-ownership));
 - a mining screenshot and explicitly selected capture clip still come from the
   linked browser's page or capture session. Immediately before submission it
   sends the final JPEG bytes to the host, which validates and uploads
@@ -266,8 +271,8 @@ linked browser receives what it can read:
 - **Browsers that know about languages** opt in: they send the languages
   their own Hachidori has, and receive every profile as the host stores it.
   Each browser still chooses the language it reads in itself; the choice is
-  never shared. **Manage languages** on such a browser changes the
-  host's languages, offering those both Hachidoris have.
+  never shared. Settings → Advanced → Languages on such a browser changes
+  the host's languages, offering those both Hachidoris have.
 - A browser that **lacks one of the host's languages** (a language arrived
   with a newer Hachidori on the host) is refused at opt-in and works as an
   older browser does until it is updated. Settings → Sharing says which
@@ -317,8 +322,8 @@ existing clients. The client's `hello` never changes.
 4. **Requests.** `hd_profile_add` and `hd_profile_remove` are forwarded to
    `hoshidicts-offscreen` (both mutating) from an opted-in connection only;
    the host refuses an add for a language it has no pack for (*The linked
-   Hachidori does not have Arabic. Update it and try again.*) and never
-   forwards a first-run add. `hd_language_selection_write` is never forwarded.
+   Hachidori does not have Arabic. Update it and try again.*).
+   `hd_language_selection_write` is never forwarded.
    The linked Anki, Anki setup and linked-import requests keep a validated
    `profileId`; the upload host passes it to the import.
 5. **Forced reconnections.** A connection must reconnect when a commit
@@ -446,3 +451,10 @@ and profile-aware linked browsers and an in-memory relay through the
 service worker's own sharing code, and `test/chrome-languages/sharing.mjs`
 (run by `node test/run.mjs chrome-languages`) does the same with real Chromes,
 the released Hachidori as the older browser and the pinned relay.
+
+## AI configuration through MCP
+
+The [MCP configuration bridge](mcp.md) lets hachidori-mcp use the same relay to
+configure languages and settings and install userscripts. It advertises
+`mcp-configuration-v1` and preserves ordinary linked browsers' local language
+selection.

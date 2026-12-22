@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 export const PROTOCOL_VERSION = 1;
+export const MCP_CAPABILITY = "mcp-configuration-v1";
+export const MCP_TARGET = "hachidori-mcp";
 export const DEFAULT_SHARING_PORT = 8771;
 // Nearby discovery must not offer this installation's own host or replace a link.
 export function canDiscoverSharingHost(sharing) {
@@ -16,9 +18,17 @@ export function canDiscoverSharingHost(sharing) {
 // reader silently sending a custom button through the wrong destination.
 export const LEGACY_LINKED_ANKI_CAPABILITY = "linked-anki-v1";
 export const LINKED_ANKI_CAPABILITY = "linked-anki-v2";
+// More custom buttons: a host that keeps action and script buttons, icons and
+// Anki buttons' marker substitutions in its settings, and mines with a
+// button's substitutions when a request names the button. A reading browser
+// sends neither the buttons nor such a request to a host without it, and a
+// host keeps those buttons when a reading browser without it saves its list.
+export const LINKED_BUTTONS_CAPABILITY = "linked-buttons-v1";
+export const LINKED_BUTTONS_UNSUPPORTED = "Update the linked Hachidori to use this button.";
 export const SHARING_CAPABILITIES = Object.freeze([
   LEGACY_LINKED_ANKI_CAPABILITY,
   LINKED_ANKI_CAPABILITY,
+  LINKED_BUTTONS_CAPABILITY,
 ]);
 // The relay's own client for its Yomitan-compatible API (hachidori-anki
 // docs/host-contract.md). Never a remote computer, never a linked browser.
@@ -56,6 +66,7 @@ export const LANGUAGE_PROFILES_OPT_IN = "hd_language_profiles_opt_in";
 // in the reading browser; the host owns every Anki and generation decision.
 // The language choice (hd_language_selection_write) stays in each browser.
 export const FORWARDED_REQUESTS = {
+  [MCP_TARGET]: new Set(["hd_mcp_describe", "hd_mcp_options_write", "hd_mcp_select_profile", "hd_mcp_user_script_write"]),
   "hoshidicts-offscreen": new Set([
     "hd_lookup", "hd_lookup_dictionary", "hd_segment", "hd_kanji", "hd_styles", "hd_media", "hd_status", "hd_memory", "hd_memory_total",
     "hd_custom_append", "hd_custom_save", "hd_apply_state", "hd_reload", "hd_remove", "hd_import",
@@ -63,7 +74,7 @@ export const FORWARDED_REQUESTS = {
   ]),
   "hoshidicts-worker": new Set([
     "hd_state_read", "hd_state_cas", "hd_custom_read", "hd_custom_cas", "hd_options_write",
-    "hd_lookup_stats_read", "hd_lookup_stats_record", "hd_word_status_override", LANGUAGE_PROFILES_OPT_IN,
+    "hd_lookup_stats_read", "hd_lookup_stats_record", "hd_word_status_override", "hd_known_words_add", LANGUAGE_PROFILES_OPT_IN,
   ]),
   "hachidori-updates": new Set(["hd_updates_schedule", "hd_updates_check", "hd_updates_install"]),
   "hachidori-setup": new Set(["hd_setup_install"]),
@@ -72,12 +83,13 @@ export const FORWARDED_REQUESTS = {
 };
 
 const MUTATING_FORWARDED_REQUESTS = {
+  [MCP_TARGET]: new Set(["hd_mcp_options_write", "hd_mcp_select_profile", "hd_mcp_user_script_write"]),
   "hoshidicts-offscreen": new Set([
     "hd_custom_append", "hd_custom_save", "hd_apply_state", "hd_reload", "hd_remove", "hd_import",
     "hd_profile_add", "hd_profile_remove",
   ]),
   "hoshidicts-worker": new Set([
-    "hd_state_cas", "hd_custom_cas", "hd_options_write", "hd_lookup_stats_record", "hd_word_status_override",
+    "hd_state_cas", "hd_custom_cas", "hd_options_write", "hd_lookup_stats_record", "hd_word_status_override", "hd_known_words_add",
   ]),
   "hachidori-updates": new Set(["hd_updates_schedule", "hd_updates_check", "hd_updates_install"]),
   "hachidori-setup": new Set(["hd_setup_install"]),
@@ -186,7 +198,7 @@ const MINING_REQUEST_FIELDS = [
   // A profile's notes follow each dictionary's direction and target language (docs/languages.md 12).
   "dictionaryDirections", "dictionaryTargetLanguages",
   "frequencyDictionaries", "configKey", "screenshot", "captureUnavailable",
-  "clientSpeech", "templateId", "allowDuplicate",
+  "clientSpeech", "templateId", "buttonId", "allowDuplicate",
 ];
 
 function selectedFields(value, fields) {
@@ -194,13 +206,22 @@ function selectedFields(value, fields) {
   return Object.fromEntries(fields.filter(field => Object.hasOwn(value, field)).map(field => [field, value[field]]));
 }
 
+const linkedIdentifier = value => typeof value === "string" && value !== "" && value.length <= 256
+  && !/[\u0000-\u001f\u007f]/u.test(value);
+
+// The Template a request mines with, and the custom button whose marker
+// substitutions it renders with (LINKED_BUTTONS_CAPABILITY).
 function selectedTemplateId(value) {
-  if (!Object.hasOwn(value ?? {}, "templateId")) return {};
-  if (typeof value.templateId !== "string" || value.templateId === "" || value.templateId.length > 256
-      || /[\u0000-\u001f\u007f]/u.test(value.templateId)) {
-    throw new Error("malformed linked Anki Template");
+  const selected = {};
+  if (Object.hasOwn(value ?? {}, "templateId")) {
+    if (!linkedIdentifier(value.templateId)) throw new Error("malformed linked Anki Template");
+    selected.templateId = value.templateId;
   }
-  return { templateId: value.templateId };
+  if (Object.hasOwn(value ?? {}, "buttonId")) {
+    if (!linkedIdentifier(value.buttonId)) throw new Error("malformed linked custom button");
+    selected.buttonId = value.buttonId;
+  }
+  return selected;
 }
 
 // The profile a linked request is for (docs/languages.md 5.4, 17.3 item 5):
@@ -227,7 +248,7 @@ export function allowLinkedAnkiRequest(message) {
   const base = { target: "hachidori-anki", type: message.type, requestId, ...selectedProfileId(message) };
   if (message.type === "hd_anki_status") return { ...base, ...selectedTemplateId(message) };
   if (message.type === "hd_anki_view") {
-    const request = selectedFields(message.request, ["term", "templateId"]);
+    const request = selectedFields(message.request, ["term", "templateId", "buttonId"]);
     Object.assign(request, selectedTemplateId(request));
     request.term = selectedFields(request.term, ["expression", "reading"]);
     return { ...base, request };
@@ -241,7 +262,7 @@ export function allowLinkedAnkiRequest(message) {
     return { ...base, request: selectedFields(message.request, ["headwords"]) };
   }
   if (message.type === "hd_anki_browse") {
-    const request = selectedFields(message.request, ["noteIds", "expression", "configKey", "templateId"]);
+    const request = selectedFields(message.request, ["noteIds", "expression", "configKey", "templateId", "buttonId"]);
     Object.assign(request, selectedTemplateId(request));
     return { ...base, request };
   }

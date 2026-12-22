@@ -324,8 +324,6 @@ export function createAnkiSettingsController({
   send,
   capabilities = { screenshot: true },
   readOwnerKey = () => "",
-  // The stored experimental flags: a feature's markers are listed only while it is on.
-  readExperimental = () => ({}),
   // The edited profile `{ id, language, packSettings }`, or null: every marker,
   // family and suggestion, as for Japanese.
   readProfile = () => null,
@@ -431,7 +429,7 @@ export function createAnkiSettingsController({
     const id = `opt-anki-template-${++nextTemplateId}`;
     let record;
     const combobox = createMarkerCombobox(document, id, field, value => editTemplate(record.field, { value }),
-      marker => (!marker.experimental || readExperimental()[marker.experimental] === true) && markerAvailable(marker.marker));
+      marker => markerAvailable(marker.marker));
     const editor = combobox.editor;
     row.querySelector(".anki-template-mode").before(combobox.root);
     label.htmlFor = editor.id;
@@ -801,7 +799,6 @@ export function createAnkiTemplateSettingsController({
   send,
   capabilities = { screenshot: true },
   createId = () => document.defaultView.crypto.randomUUID(),
-  readExperimental = () => ({}),
   readProfile = () => null,
 }) {
   const {
@@ -835,8 +832,7 @@ export function createAnkiTemplateSettingsController({
     const { anki, template } = selected();
     const templates = anki.templates.map(value => value.id === template.id
       ? {
-        id: value.id,
-        name: value.name,
+        ...value,
         ...Object.fromEntries(ANKI_TEMPLATE_CONFIG_KEYS.map(key => [key, config[key]])),
       }
       : value);
@@ -853,7 +849,6 @@ export function createAnkiTemplateSettingsController({
     send,
     capabilities,
     readOwnerKey: () => selected().template.id,
-    readExperimental,
     readProfile,
   });
 
@@ -929,7 +924,7 @@ export function createAnkiTemplateSettingsController({
     const copy = normaliseAnki({
       url: anki.url,
       apiKey: anki.apiKey,
-      templates: [{ ...template, id: uniqueId(), name: uniqueName(`${template.name} copy`) }],
+      templates: [{ ...template, kanji: false, id: uniqueId(), name: uniqueName(`${template.name} copy`) }],
     }).templates[0];
     selectedId = copy.id;
     saveTemplates(anki, [...anki.templates.slice(0, index + 1), copy, ...anki.templates.slice(index + 1)]);
@@ -956,6 +951,16 @@ export function createAnkiTemplateSettingsController({
     element("anki-template-select").focus();
   }
 
+  // The first Template marked for kanji; the kanji view's built-in button
+  // mines with it (#790). Marking one unmarks the others.
+  const kanjiTemplate = anki => anki.templates.find(template => template.kanji) ?? null;
+
+  function setKanji(event) {
+    const { anki, template } = selected();
+    saveTemplates(anki, anki.templates.map(value => ({ ...value, kanji: event.target.checked && value.id === template.id })));
+    render();
+  }
+
   function handleTemplateSelection(event) {
     setSelected(event.currentTarget.value);
   }
@@ -963,7 +968,8 @@ export function createAnkiTemplateSettingsController({
   function renderChoices(anki) {
     const select = element("anki-template-select");
     const pills = element("anki-template-pills");
-    const key = JSON.stringify(anki.templates.map(({ id, name }) => [id, name]));
+    const kanjiId = kanjiTemplate(anki)?.id;
+    const key = JSON.stringify([kanjiId, anki.templates.map(({ id, name }) => [id, name])]);
     if (renderedChoices !== key) {
       select.replaceChildren(...anki.templates.map(template => new document.defaultView.Option(template.name, template.id)));
       pills.replaceChildren(...anki.templates.map((template, index) => {
@@ -972,10 +978,11 @@ export function createAnkiTemplateSettingsController({
         pill.className = "anki-template-pill";
         pill.value = template.id;
         pill.append(template.name);
-        if (index === 0) {
+        for (const [shown, text] of [[index === 0, "Built-in"], [template.id === kanjiId, "Kanji"]]) {
+          if (!shown) continue;
           const badge = document.createElement("span");
           badge.className = "anki-template-pill-badge";
-          badge.textContent = "Built-in";
+          badge.textContent = text;
           pill.append(badge);
         }
         pill.addEventListener("click", handleTemplateSelection);
@@ -1000,6 +1007,7 @@ export function createAnkiTemplateSettingsController({
     element("anki-template-down").disabled = index === anki.templates.length - 1;
     element("anki-template-set-builtin").disabled = index === 0;
     element("anki-template-delete").disabled = anki.templates.length === 1;
+    element("opt-anki-template-kanji").checked = kanjiTemplate(anki)?.id === template.id;
   }
 
   function render() {
@@ -1033,6 +1041,7 @@ export function createAnkiTemplateSettingsController({
   element("anki-template-add").addEventListener("click", add);
   element("anki-template-duplicate").addEventListener("click", duplicate);
   element("anki-template-set-builtin").addEventListener("click", setBuiltin);
+  element("opt-anki-template-kanji").addEventListener("change", setKanji);
   element("anki-template-up").addEventListener("click", () => move(-1));
   element("anki-template-down").addEventListener("click", () => move(1));
   element("anki-template-delete").addEventListener("click", remove);

@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 (function () {
   "use strict";
+  const CHARACTER_PREFIX = "SubMiner Character Dictionary";
   const emit = (name) => window.dispatchEvent(new CustomEvent(name));
   globalThis.SubMinerHachidori = {
+    hasCharacterDictionary(presentation) {
+      return presentation.some(({ title, displayName }) => title.startsWith(CHARACTER_PREFIX)
+        || displayName?.startsWith(CHARACTER_PREFIX));
+    },
     prioritizeCharacterResults(results, { primaryReading = "" } = {}, presentation = []) {
-      const prefix = "SubMiner Character Dictionary";
       const aliases = new Map(presentation.map(entry => [entry.title, entry.displayName]));
-      const character = glossary => glossary?.dictionary?.startsWith(prefix)
-        || aliases.get(glossary?.dictionary)?.startsWith(prefix) || false;
+      const character = glossary => glossary?.dictionary?.startsWith(CHARACTER_PREFIX)
+        || aliases.get(glossary?.dictionary)?.startsWith(CHARACTER_PREFIX) || false;
       // Keep the native linguistic ranking ahead of the character preference,
       // matching Yomitan's boost before frequency and user dictionary order.
       const ranked = results.map(result => ({ ...result, term: { ...result.term,

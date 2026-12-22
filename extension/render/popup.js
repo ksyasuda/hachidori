@@ -27,22 +27,35 @@
   const METADATA_OPTION_KEYS = ["averageFrequency", "showFrequencyTagsWithAverage", "showFrequencyDictionaryNames",
     "compactFrequencyNumbers",
     "showPitchAccentFurigana", "pitchAccentFuriganaDictionary", "pitchAccentFuriganaStyle", "showPitchAccentBadge",
-    "showPitchAccentDictionaryNames", "showPitchAccentText", "showPitchAccentPosition", "showPitchAccentGraph", "hidePopupGrammarTags"];
+    "showPitchAccentDictionaryNames", "showPitchAccentText", "showPitchAccentPosition", "showPitchAccentGraph", "pitchAccentLongEi",
+    "hidePopupGrammarTags"];
 
-  // Shared keyboard semantics for rich cards and direct text definitions.
-  function findDifferentDictionary(entries, index, sign, scroll, cardsOf, dictionaryOf) {
-    const cards = cardsOf(entries[index]);
-    const view = scroll.getBoundingClientRect();
-    let visible = null, coverage = 0;
-    for (const card of sign > 0 ? cards : [...cards].reverse()) {
-      const { top, bottom } = card.getBoundingClientRect();
-      const shown = Math.min(bottom, view.bottom) - Math.max(top, view.top);
-      if (shown > coverage) { visible = card; coverage = shown; }
+  // Start at the leading visible card, not the largest visible definition.
+  // A retained target keeps short cards navigable when scrolling is clamped.
+  function findDifferentDictionary(entries, index, sign, scroll, cardsOf, dictionaryOf, current = null) {
+    let visible = null;
+    if (current && current.scrollTop === scroll.scrollTop && entries.includes(current.entry)
+        && cardsOf(current.entry).includes(current.target)) {
+      index = entries.indexOf(current.entry);
+      visible = current.target;
+    } else {
+      const view = scroll.getBoundingClientRect();
+      // A clicked entry normally remains visible; recover if manual scrolling
+      // has moved it away, without scanning every entry on the normal path.
+      const visibleCard = entry => cardsOf(entry).find(card => {
+        const { top, bottom } = card.getBoundingClientRect();
+        return bottom > view.top && top < view.bottom;
+      });
+      visible = visibleCard(entries[index]);
+      if (!visible) index = entries.findIndex(entry => {
+        visible = visibleCard(entry);
+        return Boolean(visible);
+      });
     }
     if (!visible) return null;
     const dictionary = dictionaryOf(visible);
     for (let i = index; i >= 0 && i < entries.length; i += sign) {
-      const ordered = sign > 0 ? cardsOf(entries[i]) : cardsOf(entries[i]).reverse();
+      const ordered = sign > 0 ? cardsOf(entries[i]) : [...cardsOf(entries[i])].reverse();
       const start = i === index ? ordered.indexOf(visible) + 1 : 0;
       const target = ordered.slice(start).find(card => dictionaryOf(card) !== dictionary);
       if (target) return { index: i, target };
@@ -62,22 +75,34 @@
   const DEFAULT_HIGHLIGHT_NAME = "gsm-hoshidicts-match";
   // Adopted sheets follow ordinary dictionary styles, even ones appended later.
   // Shadow DOM provides the scope; wrapping user rules would change their CSS.
+  // `update` takes the user's stylesheets in cascade order (userPopupStyles in
+  // reader-options.js): one sheet each, so a rule one stylesheet leaves open
+  // cannot swallow the next. An edit re-parses its sheet in place; the
+  // adopted list changes only when the number of sheets does.
   function createCustomPopupStyle(shadow) {
-    let current = "";
-    let sheet;
-    const detach = () => { shadow.adoptedStyleSheets = shadow.adoptedStyleSheets.filter(value => value !== sheet); };
+    let current = [];
+    let sheets = [];
+    const adopt = (next) => {
+      const kept = shadow.adoptedStyleSheets.filter(value => !sheets.includes(value));
+      shadow.adoptedStyleSheets = [...kept, ...next];
+      sheets = next;
+    };
     return {
-      update(css) {
-        if (css === current) return false;
-        if (css) {
-          sheet ??= new shadow.ownerDocument.defaultView.CSSStyleSheet();
-          sheet.replaceSync(css);
-          if (!current) shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, sheet];
-        } else detach();
+      update(styles) {
+        const css = styles.filter(Boolean);
+        if (css.length === current.length && css.every((text, index) => text === current[index])) return false;
+        const { CSSStyleSheet } = shadow.ownerDocument.defaultView;
+        const next = css.map((text, index) => {
+          const sheet = sheets[index] ?? new CSSStyleSheet();
+          if (text !== current[index]) sheet.replaceSync(text);
+          return sheet;
+        });
+        if (next.length === sheets.length) sheets = next;
+        else adopt(next);
         current = css;
         return true;
       },
-      destroy() { if (current) detach(); },
+      destroy() { if (sheets.length > 0) adopt([]); },
     };
   }
   // Both the live reader and Settings preview use the same palette and sizing
@@ -125,9 +150,11 @@
         if (options.personalDictionaryEnabled === false) host.dataset.hoshidictsNoteButton = "hidden";
         else delete host.dataset.hoshidictsNoteButton;
         // Yomitan's glossaryLayoutMode is CSS over unchanged markup, so a
-        // switch keeps open views, Note drafts and listeners.
-        if (options.glossaryLayoutMode === "compact") host.dataset.hoshidictsGlossaryLayout = "compact";
-        else delete host.dataset.hoshidictsGlossaryLayout;
+        // switch keeps open views, Note drafts and listeners. Compact popup
+        // and Anki looks the same here, as Yomitan's ^=compact rules do.
+        if (options.glossaryLayoutMode === "compact" || options.glossaryLayoutMode === "compact-popup-anki") {
+          host.dataset.hoshidictsGlossaryLayout = "compact";
+        } else delete host.dataset.hoshidictsGlossaryLayout;
         // Colouring is CSS over the group each headword and badge carries, so a
         // switch keeps open views, Note drafts and focus.
         if (options.showPitchAccentColors === true) host.dataset.hoshidictsPitchColors = "on";
@@ -137,6 +164,10 @@
         if (options.popupThemeVariant && options.popupThemeVariant !== "auto") {
           host.dataset.hoshidictsThemeVariant = options.popupThemeVariant;
         } else delete host.dataset.hoshidictsThemeVariant;
+        // An opaque popup repaints its background under the scrolling results
+        // (reader.css) so Chromium can keep subpixel text there (#784).
+        if (options.popupOpacityPercent >= 100) host.dataset.hoshidictsOpaque = "on";
+        else delete host.dataset.hoshidictsOpaque;
         for (const [key, variable, unit] of [
           ["popupOpacityPercent", "opacity", "%"], ["popupWidthPx", "width", "px"], ["popupHeightPx", "height", "px"],
           ["popupScalePercent", "scale", "%"],
@@ -695,7 +726,8 @@
     list.dataset.count = String(pitches.length);
     pitches.forEach((pitch, index) => {
       const item = createPronunciationPitchAccent(documentRef, reading, pitch, { text: display.showPitchAccentText,
-        position: display.showPitchAccentPosition, graph: display.showPitchAccentGraph, wordClasses: display.wordClasses,
+        position: display.showPitchAccentPosition, graph: display.showPitchAccentGraph,
+        longEi: display.pitchAccentLongEi, wordClasses: display.wordClasses,
         expression: display.expression });
       item.classList.add("gsm-hoshidicts-tag-pitch");
       item.dataset.index = String(index);
@@ -2147,20 +2179,23 @@
   // Yomitan places a child. Either falls back to the side that fits, then to
   // the roomier side. Like Yomitan's _getConstrainedPositionBinary, a pane
   // that fits on neither side is shortened to that side's room instead of
-  // covering the word, so the requested height is a maximum.
-  function calculatePopupPosition(anchorRect, popupSize, viewport, { gap = 4, padding = 6, vertical = false, preferBelow = false } = {}) {
-    const width = Math.min(popupSize.width, Math.max(1, viewport.width - padding * 2));
+  // covering the word, so the requested height is a maximum. Beside vertical
+  // text the same applies to the width unless keepWidth is set.
+  function calculatePopupPosition(anchorRect, popupSize, viewport, {
+    gap = 4, padding = 6, vertical = false, preferBelow = false, keepWidth = false,
+  } = {}) {
+    let width = Math.min(popupSize.width, Math.max(1, viewport.width - padding * 2));
     let height = Math.min(popupSize.height, Math.max(1, viewport.height - padding * 2));
     const clamp = (value, minimum, maximum) => Math.max(minimum, Math.min(value, maximum));
     let left;
     let top;
     let placement;
     if (vertical) {
-      const spaceRight = viewport.width - anchorRect.right - gap;
-      const spaceLeft = anchorRect.left - gap;
-      left = spaceRight >= width || spaceRight >= spaceLeft
-        ? anchorRect.right + gap
-        : anchorRect.left - gap - width;
+      const spaceRight = Math.max(0, viewport.width - padding - anchorRect.right - gap);
+      const spaceLeft = Math.max(0, anchorRect.left - gap - padding);
+      const placeRight = spaceRight >= width || spaceRight >= spaceLeft;
+      if (!keepWidth) width = Math.max(1, Math.min(width, placeRight ? spaceRight : spaceLeft));
+      left = placeRight ? anchorRect.right + gap : anchorRect.left - gap - width;
       top = anchorRect.top;
       placement = "beside";
     } else {
@@ -2234,9 +2269,11 @@
       const zoom = getCoordinateScale();
       preview.firstElementChild.style.maxWidth = `${Math.max(1, windowRef.innerWidth * zoom - 16)}px`;
       preview.firstElementChild.style.maxHeight = `${Math.max(1, windowRef.innerHeight * zoom - 16)}px`;
+      // The preview keeps its measured size and is clamped onto the screen,
+      // over its link if need be.
       const position = calculatePopupPosition(scaleRect(anchorRect, zoom), scaleRect(preview.getBoundingClientRect(), zoom), {
         width: windowRef.innerWidth * zoom, height: windowRef.innerHeight * zoom,
-      }, { gap: 8, padding: 8, vertical: true });
+      }, { gap: 8, padding: 8, vertical: true, keepWidth: true });
       preview.style.left = `${position.left}px`;
       preview.style.top = `${position.top}px`;
     }
@@ -2507,11 +2544,47 @@
         };
         custom.addEventListener("click", activate);
         custom.addEventListener("auxclick", activate);
-      } else {
+      } else if (value.type === "anki") {
         custom.className = "gsm-hoshidicts-custom-anki-button gsm-hoshidicts-text-action-button";
         custom.disabled = true;
+      } else {
+        // More custom buttons: a keybind action or a user script's button.
+        // The reader decides what the press does for the entry it belongs to.
+        custom.className = `gsm-hoshidicts-custom-${value.type}-button gsm-hoshidicts-text-action-button`;
+        custom.addEventListener("click", event => {
+          if (event.defaultPrevented || event.button !== 0) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const current = customButtons.find(candidate => candidate.id === custom.dataset.customButtonId);
+          if (!current || custom.disabled || !custom.isConnected || popup.hidden || !popup.contains(actions)
+              || renderContext.isCurrentRequest?.() === false) return;
+          options.onCustomActionClick?.({ button: custom, value: current, prefill: readPrefill() || {} });
+        });
       }
       return custom;
+    }
+
+    // A button's icon replaces its name on screen, which stays its accessible
+    // name. The name element becomes the icon, as the JL and Crystal themes
+    // make their first two custom buttons' names icons.
+    function applyIcon(custom, value) {
+      const label = custom.firstElementChild;
+      if (value.icon) {
+        custom.dataset.customButtonIcon = value.icon;
+        label.classList.add("hd-icon", "gsm-hoshidicts-custom-action-icon");
+        label.dataset.icon = value.icon;
+        label.setAttribute("aria-hidden", "true");
+      } else if (custom.dataset.customButtonIcon) {
+        delete custom.dataset.customButtonIcon;
+        label.classList.remove("hd-icon", "gsm-hoshidicts-custom-action-icon");
+        delete label.dataset.icon;
+        label.removeAttribute("aria-hidden");
+      }
+    }
+
+    function customTitle(value) {
+      if (value.type === "anki") return `Send to Anki with ${value.label}`;
+      return value.label;
     }
 
     function updateButtons() {
@@ -2519,7 +2592,7 @@
       const ordered = [];
       for (const value of customButtons) {
         let custom = buttonNodes.get(value.id);
-        const expectedType = value.type === "anki" ? "anki" : "link";
+        const expectedType = value.type;
         if (custom && custom.dataset.customButtonType !== expectedType) {
           custom.remove();
           buttonNodes.delete(value.id);
@@ -2532,10 +2605,13 @@
         }
         custom.firstElementChild.textContent = value.label;
         custom.dataset.customButtonLabel = value.label;
-        custom.title = value.type === "anki" ? `Send to Anki with ${value.label}` : value.label;
+        custom.title = customTitle(value);
         custom.setAttribute("aria-label", custom.title);
+        applyIcon(custom, value);
         if (value.type === "anki") custom.dataset.ankiTemplateId = value.templateId;
         else delete custom.dataset.ankiTemplateId;
+        if (value.type === "action") custom.dataset.customAction = value.action;
+        else delete custom.dataset.customAction;
         retained.add(value.id);
         ordered.push(custom);
       }
@@ -2676,13 +2752,17 @@
     // when a keybind focuses an entry or the reader clicks one, and when a
     // scroll puts another entry in the pinned header (renderResultPanel).
     let currentEntry = null;
+    let dictionaryNavigation = null;
     let shownResult = null;
     const entryNodes = () => [...contentScroll.querySelectorAll(
       ":scope > .gsm-hoshidicts-tab-panel > .gsm-hoshidicts-entry, :scope > .gsm-hoshidicts-kanji-entry")];
     contentScroll.addEventListener("click", event => {
       const entry = event.button === 0 && event.target instanceof windowRef.Element
         ? event.target.closest(".gsm-hoshidicts-entry, .gsm-hoshidicts-kanji-entry") : null;
-      if (entry && entryNodes().includes(entry)) currentEntry = entry;
+      if (entry && entryNodes().includes(entry)) {
+        currentEntry = entry;
+        dictionaryNavigation = null;
+      }
     });
     // Scroll events arrive at most once a frame; each reads two header edges.
     const onContentScroll = () => shownResult?.update();
@@ -2713,8 +2793,8 @@
       return Boolean(showMore);
     }
 
-    // Yomitan starts from the current entry's most visible definition and moves
-    // to the nearest definition from another dictionary; here each dictionary
+    // Move one dictionary card at a time, including short cards at the end
+    // of the scrollport; here each dictionary
     // is one glossary card. Kanji views have no such definitions.
     function focusEntryWithDifferentDictionary(nodes, index, sign) {
       const cardsOf = node => node.classList.contains("gsm-hoshidicts-entry")
@@ -2722,8 +2802,11 @@
       const dictionaryOf = card => card.querySelector(":scope > .gsm-hoshidicts-definitions > .definition-item")
         ?.dataset.dictionary ?? "";
       const search = entries => {
-        const found = findDifferentDictionary(entries, index, sign, contentScroll, cardsOf, dictionaryOf);
-        return found ? scrollToEntry(entries, found.index, found.target) : false;
+        const found = findDifferentDictionary(entries, index, sign, contentScroll, cardsOf, dictionaryOf, dictionaryNavigation);
+        if (!found) return false;
+        scrollToEntry(entries, found.index, found.target);
+        dictionaryNavigation = { entry: entries[found.index], target: found.target, scrollTop: contentScroll.scrollTop };
+        return true;
       };
       return search(nodes) || (sign > 0 && expandEntries() && search(entryNodes()));
     }
@@ -2733,6 +2816,7 @@
       if (nodes.length === 0) return false;
       const index = currentEntryIndex(nodes);
       if (target.dictionary) return focusEntryWithDifferentDictionary(nodes, index, Math.sign(target.dictionary));
+      dictionaryNavigation = null;
       const next = target === "first" ? 0 : target === "last" ? Infinity : index + target.offset;
       if (next >= nodes.length && expandEntries()) nodes = entryNodes();
       return scrollToEntry(nodes, Math.max(0, Math.min(nodes.length - 1, next)));
@@ -2882,6 +2966,7 @@
       captureTermView = null;
       pendingScrollRestoration = null;
       currentEntry = null;
+      dictionaryNavigation = null;
       // A retained lookup toolbar must not keep another result's actions.
       shownResult?.release();
       shownResult = null;
@@ -3109,6 +3194,7 @@
         showPitchAccentText = true,
         showPitchAccentPosition = true,
         showPitchAccentGraph = false,
+        pitchAccentLongEi = false,
         imageContext,
         isCurrent,
         onLayoutChange,
@@ -3149,6 +3235,7 @@
           showPitchAccentText: context.showPitchAccentText !== false,
           showPitchAccentPosition: context.showPitchAccentPosition !== false,
           showPitchAccentGraph: context.showPitchAccentGraph === true,
+          pitchAccentLongEi: context.pitchAccentLongEi === true,
           // Kifuku needs the term's word classes and expression; no option changes a group.
           wordClasses: parseTagList(result.term.rules),
           expression: String(result.term.expression || "").trim(),
@@ -3208,7 +3295,7 @@
       } else appendTranscriptions(ipaRow);
       const context = { dictionaryPresentation, averageFrequency, showFrequencyTagsWithAverage,
         showFrequencyDictionaryNames, compactFrequencyNumbers, showPitchAccentBadge: includePitch, showPitchAccentDictionaryNames,
-        showPitchAccentText, showPitchAccentPosition, showPitchAccentGraph };
+        showPitchAccentText, showPitchAccentPosition, showPitchAccentGraph, pitchAccentLongEi };
       updateFrequency(context);
       updatePitch(context);
       entry.append(frequencyRow, pitchRow, ipaRow);
@@ -3608,11 +3695,12 @@
 
       function updateShownEntry({ navigated = false } = {}) {
         // A Note draft, a pending save or a child popup hold the header, and so
-        // does a focused custom Anki button: re-checking it for another result
-        // would disable it and take its focus.
+        // does a focused custom Anki or action button: re-checking it for
+        // another result would disable or hide it and take its focus.
         const focused = popup.getRootNode().activeElement;
         if (popup.hidden || !isCurrent() || options.canProjectDictionaryPresentation?.() === false
-            || (lookupActions.contains(focused) && focused.matches(".gsm-hoshidicts-custom-anki-button"))) return;
+            || (lookupActions.contains(focused)
+              && focused.matches(".gsm-hoshidicts-custom-anki-button, .gsm-hoshidicts-custom-action-button"))) return;
         const top = contentScroll.getBoundingClientRect().top + 1;
         // A header without a box (no layout yet) has not scrolled anywhere.
         const above = index => {
@@ -3626,8 +3714,9 @@
         showEntry(index);
         // Navigation chose its own current entry, which may be beyond reach.
         if (!navigated) currentEntry = entryMetadata[index].entry;
-        if (lookupActions.querySelector(":scope > .gsm-hoshidicts-custom-anki-button")) {
-          // Same arrays; the custom Anki buttons now belong to another entry.
+        if (lookupActions.querySelector(
+          ":scope > :is(.gsm-hoshidicts-custom-anki-button, .gsm-hoshidicts-custom-action-button)")) {
+          // Same arrays; the custom Anki and action buttons now belong to another entry.
           onResultsExpanded({ audioButtons, miningActions });
         }
       }
@@ -3764,6 +3853,7 @@
             showPitchAccentText: renderContext.showPitchAccentText !== false,
             showPitchAccentPosition: renderContext.showPitchAccentPosition !== false,
             showPitchAccentGraph: renderContext.showPitchAccentGraph === true,
+            pitchAccentLongEi: renderContext.pitchAccentLongEi === true,
             language,
           }
         );
@@ -3950,8 +4040,10 @@
           positionPopup();
         }));
         panel.appendChild(showMore);
-        function scheduleNextResult() {
-          windowRef.requestAnimationFrame(() => {
+        // The rest waits for the first entry to paint, unless the popup has
+        // already painted this lookup's first reply (#811).
+        function scheduleNextResult(painted = false) {
+          const run = () => {
             windowRef.setTimeout(() => runRenderAction(isCurrent, renderContext, () => {
               if (nextResultIndex >= results.length) return;
               const deadline = windowRef.performance.now() + 8;
@@ -3969,9 +4061,10 @@
               }
               positionPopup();
             }), 0);
-          });
+          };
+          if (painted) run(); else windowRef.requestAnimationFrame(run);
         }
-        scheduleNextResult();
+        scheduleNextResult(renderContext.painted === true);
       }
 
       currentSourceHighlight = {
@@ -4016,7 +4109,7 @@
             .some(key => imageContext[key] !== appliedMetadata[key]) || nextModes !== appliedFrequencyModes;
           const grammarChanged = imageContext.hidePopupGrammarTags !== appliedMetadata.hidePopupGrammarTags;
           const pitchChanged = ["showPitchAccentBadge", "showPitchAccentDictionaryNames", "showPitchAccentText",
-            "showPitchAccentPosition", "showPitchAccentGraph"].some(key => imageContext[key] !== appliedMetadata[key]);
+            "showPitchAccentPosition", "showPitchAccentGraph", "pitchAccentLongEi"].some(key => imageContext[key] !== appliedMetadata[key]);
           let changed = false;
           let deferred = false;
           if (labelsChanged) changed = updateMetadataLabels(primaryMetadataCapsule, results[0]);

@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { encodeBase64 } from "./base64.js";
-import { GIF_MAX_FPS, GIF_MAX_WIDTH, encodeLoopingGif, selectGifFrames } from "./netflix-gif.js";
+import { GIF_MAX_FPS, GIF_MAX_WIDTH, selectGifFrames } from "./netflix-gif.js";
+import { encodeVideoImage } from "./video-image.js";
 import "./netflix-audio.js";
+import { sentenceAudioBase64 } from "./sentence-audio.js";
 
-// Experimental Netflix mining's recorder. netflix-recorder.html runs this in a
-// hidden extension frame inside the Netflix tab while the page replays one
+// Experimental Netflix mining's recorder, which YouTube mining shares.
+// netflix-recorder.html (youtube-recorder.html on YouTube) runs this in a
+// hidden extension frame inside the site's tab while the page replays one
 // subtitle line: it records the tab's audio from a chrome.tabCapture stream,
 // then cuts the line out of it by the media times the page reported and
-// encodes a mono WAV for Anki. When a field is mapped to {gif}, it also records
-// the stream's video track and encodes a looping GIF of the line. Only the WAV
-// and the GIF leave the frame. The page's own line audio (netflix-audio.js)
-// records sentence audio without it where it can; this frame then records
-// only the GIF.
+// encodes its sentence audio for Anki (sentence-audio.js). When a field is
+// mapped to {gif}, it also records the stream's video track and encodes a
+// looping GIF of the line. Only the sentence audio and the GIF leave the
+// frame. The page's own line audio (netflix-audio.js) records sentence audio
+// without it where it can; this frame then records only the GIF.
 //
 // The frame, not the offscreen document, opens the stream: a tab stream ID is
 // usable only in the process of the context that asked for it, and the
 // offscreen document is cross-origin isolated for the threaded engine, so it
 // runs in another process than the service worker. Chrome mutes a tab while it
 // is captured, so the replay can be silent.
-const { PAD_MS, clockDomain, encodeMonoWav, isSilent, monoSamples } = globalThis.HDNetflixAudio;
+const { PAD_MS, clockDomain, isSilent, monoSamples } = globalThis.HDNetflixAudio;
 
 // The audio kept before and after the cue.
 export const SENTENCE_PAD_MS = PAD_MS;
@@ -133,13 +136,29 @@ function createVideoFrameClock({ timeOrigin, now }) {
   };
 }
 
-// Draws a VideoFrame into a reusable canvas at most GIF_MAX_WIDTH wide and reads
-// its RGBA back, so the VideoFrame can be closed at once rather than kept in
-// memory. Returns null before the frame's size is known.
+// Where a crop (the video, on YouTube: fractions of the tab's width and height
+// and the tab's aspect ratio, which the worker checked) lies in a frame. Chrome
+// scales the tab to fit the capture's size and centres it, so a frame whose
+// shape differs from the tab's has bars along two of its edges.
+function cropRect(crop, frameWidth, frameHeight) {
+  const scale = Math.min(frameWidth / crop.aspect, frameHeight);
+  const viewWidth = scale * crop.aspect, viewHeight = scale;
+  return { x: Math.round((frameWidth - viewWidth) / 2 + crop.left * viewWidth),
+    y: Math.round((frameHeight - viewHeight) / 2 + crop.top * viewHeight),
+    width: Math.max(1, Math.round(crop.width * viewWidth)), height: Math.max(1, Math.round(crop.height * viewHeight)) };
+}
+
+// Draws a VideoFrame, or the part of it a crop keeps, into a reusable canvas
+// at most GIF_MAX_WIDTH wide and reads its RGBA back, so the VideoFrame can be
+// closed at once rather than kept in memory. Returns null before the frame's
+// size is known.
 function rasterise(current, frame, window) {
-  const width = frame.displayWidth || frame.codedWidth;
-  const height = frame.displayHeight || frame.codedHeight;
-  if (!width || !height) return null;
+  const frameWidth = frame.displayWidth || frame.codedWidth;
+  const frameHeight = frame.displayHeight || frame.codedHeight;
+  if (!frameWidth || !frameHeight) return null;
+  const source = current.crop ? cropRect(current.crop, frameWidth, frameHeight) : null;
+  const width = source ? source.width : frameWidth;
+  const height = source ? source.height : frameHeight;
   const scale = Math.min(1, GIF_MAX_WIDTH / width);
   const outWidth = Math.max(1, Math.round(width * scale));
   const outHeight = Math.max(1, Math.round(height * scale));
@@ -149,7 +168,11 @@ function rasterise(current, frame, window) {
     current.gifWidth = outWidth;
     current.gifHeight = outHeight;
   }
-  current.context.drawImage(frame, 0, 0, outWidth, outHeight);
+  if (source) {
+    current.context.drawImage(frame, source.x, source.y, width, height, 0, 0, outWidth, outHeight);
+  } else {
+    current.context.drawImage(frame, 0, 0, outWidth, outHeight);
+  }
   return current.context.getImageData(0, 0, outWidth, outHeight).data;
 }
 
@@ -181,21 +204,32 @@ function readVideo(current, window) {
 // The looping GIF of the line, from the frames kept while it played, in the
 // cue's own window. A GIF the encoder cannot make is simply absent: the note
 // falls back to the screenshot, like any other capture failure.
-function encodeGif(current, { startMs, endMs, offset }) {
+async function encodeGif(current, { startMs, endMs, offset }, window) {
   if (!current.gif || current.frames.length === 0 || current.gifWidth === 0) return undefined;
   const placed = current.frames.map(frame => ({ data: frame.data, mediaMs: frame.wallMs - offset }));
   const entries = selectGifFrames(placed, { startMs, endMs });
   if (entries.length === 0) return undefined;
-  try {
-    return encodeBase64(encodeLoopingGif(entries.map(entry => ({ data: entry.frame.data, delayMs: entry.delayMs })),
-      current.gifWidth, current.gifHeight));
-  } catch {
-    return undefined;
+  const frames = entries.map(entry => ({ data: entry.frame.data, delayMs: entry.delayMs }));
+  if ((current.encoding?.videoImageFormat ?? "gif") === "gif") {
+    return encodeBase64(await encodeVideoImage(frames, current.gifWidth, current.gifHeight));
   }
+  // Native AV1 and WebP encoding run off the recorder's main thread.
+  const worker = new window.Worker(new URL("video-image-worker.js", import.meta.url), { type: "module" });
+  try {
+    const bytes = await new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) => data.error ? reject(new Error(data.error)) : resolve(data.bytes);
+      worker.onerror = event => reject(new Error(event.message));
+      worker.postMessage({ entries: frames, width: current.gifWidth, height: current.gifHeight, options: current.encoding },
+        frames.map(frame => frame.data.buffer));
+    });
+    return encodeBase64(bytes);
+  } finally { worker.terminate(); }
 }
 
+// `site` names the site in what the recorder reports (Netflix, YouTube).
 export function createNetflixRecorder(window, {
   now = () => window.performance.timeOrigin + window.performance.now(),
+  site = "Netflix",
 } = {}) {
   let session = null;
 
@@ -211,17 +245,18 @@ export function createNetflixRecorder(window, {
   // Opens this tab's stream and starts placing its samples. Chrome hands a
   // stream ID only to an extension the user invoked on the tab, and the ID is
   // used here, in the context that asked for it.
-  async function start({ targetTabId, limitMs, audio = true, gif = false }) {
+  async function start({ targetTabId, limitMs, audio = true, gif = false, crop = null, encoding }) {
     if (!Number.isSafeInteger(targetTabId) || !Number.isFinite(limitMs) || limitMs <= 0) {
-      throw new Error("The Netflix recording request is invalid.");
+      throw new Error(`The ${site} recording request is invalid.`);
     }
     if (session !== null) stop(session);
     // The audio track is opened either way: it mutes the tab for the replay
     // and tells finish when the capture has caught up. Only a {sentence-audio}
-    // field needs its WAV, and video is captured only for a {gif} field.
+    // field needs its sound, and video is captured only for a {gif} field.
     const current = { stream: null, reader: null, chunks: [], sampleRate: null, timer: null, waiter: null,
       clock: createAudioFrameClock({ timeOrigin: window.performance.timeOrigin, now }), audio,
-      gif, videoReader: null, frames: [], lastVideoMs: null, canvas: null, context: null, gifWidth: 0, gifHeight: 0,
+      gif, crop, encoding, videoReader: null, frames: [], lastVideoMs: null, canvas: null, context: null, gifWidth: 0,
+      gifHeight: 0,
       videoClock: createVideoFrameClock({ timeOrigin: window.performance.timeOrigin, now }) };
     session = current;
     try {
@@ -284,24 +319,29 @@ export function createNetflixRecorder(window, {
     } finally {
       stop(current);
     }
-    if (offset === null) throw new Error("Netflix did not play the line, so nothing was recorded.");
-    const gif = encodeGif(current, { startMs, endMs, offset });
-    if (!current.audio) return gif ? { gif } : {};
+    if (offset === null) throw new Error(`${site} did not play the line, so nothing was recorded.`);
+    let image = {};
+    try {
+      const gif = await encodeGif(current, { startMs, endMs, offset }, window);
+      if (gif) image = { gif };
+    } catch (error) { image = { imageError: error.message }; }
+    if (!current.audio) return image;
     const samples = clipSamples(current.chunks, { originMs: current.clock.originMs, sampleRate: current.sampleRate,
       startMs: startMs - SENTENCE_PAD_MS + offset, endMs: endMs + SENTENCE_PAD_MS + offset });
     if (samples === null) throw new Error("No audio was recorded while the line played.");
-    if (isSilent(samples)) return { silent: true, ...(gif ? { gif } : {}) };
-    return { silent: false, data: encodeBase64(encodeMonoWav(samples, current.sampleRate)), ...(gif ? { gif } : {}) };
+    if (isSilent(samples)) return { silent: true, ...image };
+    return { silent: false, data: await sentenceAudioBase64(samples, current.sampleRate, current.encoding), ...image };
   }
 
   return { start, finish, stop: () => { if (session !== null) stop(session); } };
 }
 
-// netflix-recorder.html's side of its port to the service worker: one
-// recording per frame, answered message by message.
-export function connectNetflixRecorder(window) {
-  const recorder = createNetflixRecorder(window);
-  const port = window.chrome.runtime.connect({ name: "hachidori-netflix-recorder" });
+// netflix-recorder.html's side of its port to the service worker, and
+// youtube-recorder.html's with YouTube's port and name: one recording per
+// frame, answered message by message.
+export function connectNetflixRecorder(window, { port: name = "hachidori-netflix-recorder", site = "Netflix" } = {}) {
+  const recorder = createNetflixRecorder(window, { site });
+  const port = window.chrome.runtime.connect({ name });
   const answer = (task, reply) => task.then(
     result => port.postMessage({ type: reply, ...result }),
     error => port.postMessage({ type: "error", error: error?.message || String(error) }),

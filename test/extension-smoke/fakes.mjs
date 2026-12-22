@@ -34,6 +34,10 @@ import {
 } from "../../extension/local-audio-setup.js";
 import { captureNetflixPreview } from "../../extension/netflix-preview.js";
 import { NETFLIX_SCRIPTS } from "../../extension/netflix.js";
+import { YOUTUBE_SCRIPTS } from "../../extension/youtube.js";
+import { CRUNCHYROLL_SCRIPTS } from "../../extension/crunchyroll.js";
+import { captureYouTubeFrame } from "../../extension/youtube-frame.js";
+import { SCRIPT_ID } from "../../extension/custom-javascript.js";
 import { canDiscoverSharingHost } from "../../extension/sharing-protocol.js";
 import { SETTINGS_PAGE_MODULES } from "../settings-modules.mjs";
 
@@ -702,10 +706,12 @@ function loadClassicScript(file, sandbox) {
 }
 
 const BACKGROUND_MODULES = ["background-core.js", "background-requests.js", "background-anki.js",
-  "background-backup.js", "background-updates.js", "background-sharing.js", "background-netflix.js", "background.js"];
+  "background-backup.js", "background-updates.js", "background-sharing.js", "background-video.js", "background-netflix.js",
+  "background-youtube.js", "background-crunchyroll.js", "background.js"];
 
 function loadBackgroundScript(sandbox, { overlayMode = false } = {}) {
-  Object.assign(sandbox, { assertBackupSnapshot, backupRevisions, createBackupDownloads, captureNetflixPreview });
+  Object.assign(sandbox, { assertBackupSnapshot, backupRevisions, createBackupDownloads, captureNetflixPreview,
+    captureYouTubeFrame });
   sandbox.createAnkiWorkerService ??= createAnkiWorkerService;
   const anki = readFileSync(resolve(EXTENSION, "anki.js"), "utf8")
     .replace(/^import[^\n]+\n/gmu, "").replace(/^export\s+/gmu, "");
@@ -751,6 +757,8 @@ function loadBackgroundScript(sandbox, { overlayMode = false } = {}) {
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*"\.\/sharing-protocol\.js";\s*/u, "")
     .replace(/^export\s+/gmu, "");
   const glossary = readFileSync(resolve(EXTENSION, "render/glossary.js"), "utf8");
+  const mcpHostSource = readFileSync(resolve(EXTENSION, "mcp-host.js"), "utf8")
+    .replace(/^import[^\n]+\n/gmu, "").replace(/^export\s+/gmu, "");
   const apiHost = readFileSync(resolve(EXTENSION, "api-host.js"), "utf8")
     .replace(/^import[^\n]+\n/gmu, "").replace(/^export\s+\{[^}]*\}\s*from[^\n]+\n/gmu, "").replace(/^export\s+/gmu, "");
   const managedSource = readFileSync(resolve(EXTENSION, "managed-dictionary-source.js"), "utf8")
@@ -777,6 +785,7 @@ function loadBackgroundScript(sandbox, { overlayMode = false } = {}) {
   // host's retry timer and alarm out of stages that fake timers or count alarms.
   sandbox.WebSocket ??= class { constructor(url) { this.url = url; this.readyState = 0; } send() {} close() {} };
   Object.assign(sandbox, {
+    SCRIPT_ID,
     ANKI_INDEX_ALARM,
     ANKI_INDEX_KEY,
     ankiIndexConfigurationChange,
@@ -785,15 +794,22 @@ function loadBackgroundScript(sandbox, { overlayMode = false } = {}) {
     detectLocalAudioSource: sandbox.detectLocalAudioSource ?? realDetectLocalAudioSource,
     applyCustomJavaScript: sandbox.applyCustomJavaScript ?? (() => Promise.resolve()),
     applyGoogleDocsFlag: sandbox.applyGoogleDocsFlag ?? (() => Promise.resolve()),
+    applyLanguageScripts: sandbox.applyLanguageScripts ?? (() => Promise.resolve()),
     applyNetflixFlag: sandbox.applyNetflixFlag ?? (() => Promise.resolve()),
+    applyYouTubeFlag: sandbox.applyYouTubeFlag ?? (() => Promise.resolve()),
+    applyCrunchyrollFlag: sandbox.applyCrunchyrollFlag ?? (() => Promise.resolve()),
     NETFLIX_SCRIPTS,
+    YOUTUBE_SCRIPTS,
+    CRUNCHYROLL_SCRIPTS,
+    // The worker's scripts belong to the version its fake manifest names.
+    BUILD_VERSION: "0.0.0-smoke",
   });
   const context = createContext(sandbox);
   context.globalThis = context;
   runInContext(
     `${readerOptions}\n${lookupStats}\n${recommended.replace(/^export\s+/gmu, "")}\n`
       + `${customDictionary}\n${jsonValue}\n${responseLimits}\n${automaticBackups}\n${overlayModeSource}\n${setupState}\n${localAudioSource}\n${sharingProtocol}\n${sharingHost}\n${sharingClient}\n${ankiTemplates}\n${glossary}\n${apiHost}\n${anki}\n${ankiSetup}\n`
-      + `${managedSource.replace(/^export\s+/gmu, "")}\n${externalLinks}\n${groupState}\n${wordStatusOverrides}\n${chromeOffscreen}\n${debugLog}\n${errorText}\n${searchWindow}\n`
+      + `${managedSource.replace(/^export\s+/gmu, "")}\n${externalLinks}\n${groupState}\n${wordStatusOverrides}\n${chromeOffscreen}\n${debugLog}\n${errorText}\n${searchWindow}\n${mcpHostSource}\n`
       + background,
     context,
     { filename: resolve(EXTENSION, "background.js") },
@@ -863,6 +879,7 @@ async function shareWithLinkedReader(storage) {
 }
 
 function loadSettingsScript(window, { overlayMode = false, recommendedInstall = async () => ({ ok: true, runId: null, sequence: 0, finished: true, entries: [] }) } = {}) {
+  window.chrome.runtime.getManifest ??= () => JSON.parse(readFileSync(resolve(EXTENSION, "manifest.json"), "utf8"));
   window.extensionApi = window.chrome;
   window.selectExtensionApi = scope => scope.chrome ?? null;
   window.isFirefox = () => false;

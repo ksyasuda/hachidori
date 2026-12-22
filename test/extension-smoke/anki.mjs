@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe } from "node:test";
 import { ANKI_INDEX_KEY } from "../../extension/anki-index-cache.js";
+import { encodeBase64 } from "../../extension/base64.js";
 import { captureNetflixPreview } from "../../extension/netflix-preview.js";
 import { answerAnkiConnect } from "../anki-connect-fake.mjs";
 import {
@@ -264,11 +265,20 @@ async function firstRunAnkiStage() {
 // A mining screenshot is captured from the page that asked, and only while that
 // page is still what the window shows.
 async function ankiScreenshotStage() {
+  const restoreOffscreen = existingOffscreenStage();
   const bus = makeBus();
   const storage = makeStorage();
   const chrome = makeChrome("anki-screenshot", bus, storage);
   const uploads = [];
   const captures = [];
+  const encodes = [];
+  let screenshotFormat = "avif";
+  bus.addListener("anki-screenshot-render", (message, _sender, reply) => {
+    if (message.type !== "hd_anki_encode_screenshot" || message.relayed !== true) return false;
+    encodes.push(message.dataUrl);
+    reply({ ok: true, dataUrl: `data:image/${screenshotFormat};base64,c2hvdA==` });
+    return false;
+  });
   let tab = { id: 7, active: true, url: "https://reader.test/page", windowId: 3 };
   let captureFailures = 0;
   let moveDuringCapture = false;
@@ -305,22 +315,45 @@ async function ankiScreenshotStage() {
       if (moveDuringCapture) tab = { ...tab, windowId: 4 };
       if (reloadDuringCapture) documentId = "replacement-document";
       if (navigateDuringCapture) tab = { ...tab, url: "https://reader.test/watch/5678" };
-      return "data:image/jpeg;base64,c2hvdA==";
+      return `data:image/${options.format};base64,c2hvdA==`;
     },
   };
-  loadBackgroundScript({ chrome, console, setTimeout, clearTimeout, AbortController, crypto, Error, Promise,
+  // A capture decodes to a 1200 × 700 picture whose every pixel is `pictureLevel`
+  // in each channel, and a cropped one encodes to the bytes "crop".
+  let pictureLevel = 0;
+  const crops = [];
+  loadBackgroundScript({ chrome, console, setTimeout, clearTimeout, AbortController, crypto, Error, Promise, encodeBase64,
+    createImageBitmap: async () => ({ width: 1200, height: 700, close() {} }),
+    OffscreenCanvas: class {
+      constructor(width, height) { crops.push([width, height]); }
+      getContext() {
+        return { drawImage() {}, getImageData: (x, y, width, height) => ({
+          data: new Uint8ClampedArray(width * height * 4).fill(pictureLevel) }) };
+      }
+      async convertToBlob() { return new Blob(["crop"]); }
+    },
     fetch(url, options) {
+      if (String(url).startsWith("data:")) return globalThis.fetch(url);
       const body = JSON.parse(options.body);
       uploads.push({ url, action: body.action, params: body.params, key: body.key ?? null });
       return Promise.resolve({ ok: true, async json() { return { result: body.params.filename, error: null }; } });
     },
   });
-  await storage.api().local.set({ options: { revision: 1, anki: { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic" } } });
+  const screenshotOptions = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic" };
+  await storage.api().local.set({ options: { revision: 1, anki: screenshotOptions } });
   const ask = (sender) => bus.sendMessage("reader", { target: "hachidori-anki", type: "hd_anki_screenshot",
     requestId: "anki-screenshot", request: {} }, sender);
   const reader = { id: chrome.runtime.id, url: tab.url, frameId: 0, documentId, tab: { id: tab.id } };
 
+  const jpeg = await ask(reader);
+  check("Anki captures JPEG directly until experimental AVIF screenshots are enabled",
+    jpeg?.ok === true && jpeg.filename.endsWith(".jpg") && captures[0]?.options.format === "jpeg" && encodes.length === 0,
+    JSON.stringify({ jpeg, captures, encodes }));
+
+  await storage.api().local.set({ options: { revision: 2, anki: screenshotOptions,
+    experimental: { avifScreenshots: true } } });
   const taken = await ask(reader);
+  screenshotFormat = "jpeg";
   tab = { ...tab, url: "https://reader.test/watch/1234?trackId=example%3Fvalue#player" };
   const spaReader = { ...reader, tab: { id: tab.id, url: tab.url } };
   const sameDocument = await ask(spaReader);
@@ -394,17 +427,18 @@ async function ankiScreenshotStage() {
   const searchTabTaken = await ask({ ...searchPage, frameId: 0, tab: { id: tab.id } });
   const toolbarRefused = await ask({ id: chrome.runtime.id, url: chrome.runtime.getURL("toolbar.html"), documentId });
   documentId = startupDocument;
-  await storage.api().local.set({ options: { revision: 2,
-    anki: { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic", captureScreenshot: false } } });
+  await storage.api().local.set({ options: { revision: 3,
+    anki: { ...screenshotOptions, captureScreenshot: false } } });
   tab = { ...tab, url: "https://reader.test/page" };
   const switchedOff = await ask(reader);
   check("a mining screenshot captures the asking page once it is still the window's own, and never any other page",
-    taken?.ok === true && /^hachidori-screenshot-[0-9a-f-]{36}\.jpg$/u.test(taken.filename)
+    taken?.ok === true && /^hachidori-screenshot-[0-9a-f-]{36}\.avif$/u.test(taken.filename)
       && /^[0-9a-f-]{36}$/u.test(taken.token ?? "")
       // The picture waits for the note: capturing talks to nothing but the tab.
       && uploads.length === 0
-      && retried?.ok === true && captures.filter(({ windowId }) => windowId === 3).length === captures.length
-      && captures.every(({ options }) => options.format === "jpeg")
+      && retried?.ok === true && /^hachidori-screenshot-[0-9a-f-]{36}\.jpg$/u.test(retried.filename)
+      && captures.slice(1).every(({ windowId, options }) => windowId === 3 && options.format === "png")
+      && encodes.length === 7 && encodes.every(dataUrl => dataUrl === "data:image/png;base64,c2hvdA==")
       && switchedAway?.ok === false && switchedAway.error.includes("no longer the active tab")
       && capturesAfterSwitch === capturesBeforeSwitch + 1
       && givenUp?.ok === false && givenUp.error.includes("quota")
@@ -428,7 +462,7 @@ async function ankiScreenshotStage() {
       && switchedOff?.ok === false && switchedOff.error.includes("turned off in Settings"),
     JSON.stringify({ taken, retried, switchedAway, givenUp, movedWindow, reloadedDuring, alreadyReloaded,
       background, navigated, fromExtensionPage, startupTaken, startupTabTaken, startupReloaded, startupGone, searchTaken,
-      searchTabTaken, toolbarRefused, switchedOff, uploads, captures, documentChecks, contextChecks }));
+      searchTabTaken, toolbarRefused, switchedOff, uploads, captures, encodes, documentChecks, contextChecks }));
 
   const injections = [];
   const previewData = "data:image/jpeg;base64,/9j/4AAQ/9k=";
@@ -439,23 +473,22 @@ async function ankiScreenshotStage() {
     duringPreview();
     return [{ frameId: 0, documentId: reader.documentId, result: previewResult }];
   } };
-  const screenshotOptions = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic" };
-  await storage.api().local.set({ options: { revision: 3, anki: screenshotOptions } });
+  await storage.api().local.set({ options: { revision: 4, anki: screenshotOptions } });
   documentId = reader.documentId;
   tab = { ...tab, url: "https://www.netflix.com/watch/81000001?trackId=123" };
   const netflixReader = { ...reader, url: tab.url, tab: { id: tab.id, url: tab.url } };
   const beforeDefault = captures.length;
   const defaultNetflix = await ask(netflixReader);
-  check("Netflix screenshots keep the viewport capture until preview screenshots are enabled",
+  check("Netflix screenshots keep the viewport capture until Netflix mining is on",
     defaultNetflix.ok === true && captures.length === beforeDefault + 1 && injections.length === 0,
     JSON.stringify({ defaultNetflix, captures: captures.length, injections: injections.length }));
 
-  await storage.api().local.set({ options: { revision: 4, anki: screenshotOptions,
-    experimental: { netflixPreviewScreenshots: true } } });
+  await storage.api().local.set({ options: { revision: 5, anki: screenshotOptions,
+    experimental: { netflixMining: true } } });
   const beforePreview = captures.length;
   const previewTaken = await ask(netflixReader);
   const injected = injections[0];
-  check("enabled Netflix previews target the exact top-frame document in MAIN world without viewport capture",
+  check("Netflix mining's previews target the exact top-frame document in MAIN world without viewport capture",
     previewTaken.ok === true && captures.length === beforePreview && injections.length === 1
       && injected.func === captureNetflixPreview && injected.world === "MAIN"
       && injected.target.tabId === tab.id && injected.target.documentIds.join() === reader.documentId
@@ -501,6 +534,29 @@ async function ankiScreenshotStage() {
     subframe.ok === true && ordinaryPage.ok === true && captures.length === beforePreview + 2
       && injections.length === beforeInactive,
     JSON.stringify({ subframe, ordinaryPage }));
+
+  // A note from a Netflix subtitle sends where the video's picture is. That
+  // part of the viewport is its screenshot while it shows the video, and
+  // Netflix's preview stands in for it only once it comes out black.
+  tab = { ...tab, url: netflixReader.url };
+  const crop = { left: 0.1, top: 0, width: 0.8, height: 1, aspect: 1200 / 700 };
+  const askVideo = sender => bus.sendMessage("reader", { target: "hachidori-anki", type: "hd_anki_screenshot",
+    requestId: "anki-screenshot", request: {}, crop }, sender);
+  const beforeVideo = { captures: captures.length, injections: injections.length };
+  pictureLevel = 17;
+  const videoShown = await askVideo(netflixReader);
+  const afterShown = { captures: captures.length, injections: injections.length };
+  pictureLevel = 16;
+  const videoBlack = await askVideo(netflixReader);
+  check("Netflix mining takes a subtitle note's picture of the video from the viewport, and its preview only when it is black",
+    videoShown.ok === true && afterShown.captures === beforeVideo.captures + 1
+      && afterShown.injections === beforeVideo.injections
+      && videoBlack.ok === true && captures.length === afterShown.captures + 1
+      && injections.length === afterShown.injections + 1
+      && JSON.stringify(crops) === JSON.stringify([[960, 700], [960, 700]]),
+    JSON.stringify({ videoShown, videoBlack, beforeVideo, afterShown, crops, captures: captures.length,
+      injections: injections.length }));
+  restoreOffscreen();
 }
 
 async function ankiBackgroundStage() {
@@ -591,7 +647,7 @@ async function ankiWordStatusStage() {
     refreshes.push(rows => sendResponse({ type: "hd_anki_index_refresh_result", requestId: message.requestId, ok: true, rows }));
     return true;
   });
-  await storage.api().local.set({ options: { anki: { model: "Basic", fields: { expression: "Front" } }, revision: 1 } });
+  await storage.api().local.set({ options: { anki: { model: "Basic", fields: { expression: "Front" }, duplicateScope: "all" }, revision: 1 } });
   loadBackgroundScript({ chrome, console, setTimeout, clearTimeout, Promise, Error, WebSocket: FakeSharingSocket,
     fetch: async (url) => {
       ankiConnect.push(String(url));
@@ -645,7 +701,7 @@ async function ankiWordStatusStage() {
   const storedOptions = storage.raw.get("options");
   const sourceWrite = await bus.sendMessage("word-status-settings", { target: "hoshidicts-worker", type: "hd_options_write",
     requestId: "word-status-source", baseRevision: storedOptions.revision, options: { anki: {
-      ...globalThis.HDReaderOptions.normaliseOptions(storedOptions).anki, duplicateScope: "all" } } });
+      ...globalThis.HDReaderOptions.normaliseOptions(storedOptions).anki, model: "Another note type" } } });
   await settle(() => broadcasts.length >= beforeSource + 2 && refreshes.length === 2);
   const sourceChanged = broadcasts.slice(beforeSource).map(entry => entry.message.revision);
   const unavailable = await ask({ headwords: ["食べる"] }, "source-word-status");
@@ -791,6 +847,19 @@ async function wordStatusOverridesStage() {
     JSON.stringify({ mirroredOnHello, forwarded, linkedReply, mirrored: clientStorage.raw.get("wordStatusOverrides") }));
   await clientBus.sendMessage("word-overrides-client-settings", {
     target: "hachidori-sharing", type: "hd_sharing_client_unlink", requestId: "word-overrides-unlink" });
+  const beforeBatch = overrideWrites();
+  const addWords = text => bus.sendMessage("word-overrides-settings", {
+    target: "hoshidicts-worker", type: "hd_known_words_add", requestId: "batch", text }, page);
+  const [batch, concurrent] = await Promise.all([addWords(" 犬 \r\n猫\n猫\nさん\n "),
+    change({ headword: "学校", status: "known" }, "concurrent")]);
+  const repeated = await addWords("猫\n犬\nさん");
+  const malformedBatch = await addWords(null);
+  check("pasted known words commit once, compose with popup marks and skip duplicates without another write",
+    batch.ok === true && batch.added === 2 && concurrent.ok === true && repeated.ok === true && repeated.added === 0
+      && malformedBatch.ok === false && overrideWrites() === beforeBatch + 2
+      && JSON.stringify(storage.raw.get("wordStatusOverrides"))
+        === JSON.stringify({ revision: 7, known: ["犬", "猫", "さん", "学校"], ignored: [] }),
+    JSON.stringify({ batch, concurrent, repeated, malformedBatch, stored: storage.raw.get("wordStatusOverrides") }));
   restoreOffscreen();
 }
 

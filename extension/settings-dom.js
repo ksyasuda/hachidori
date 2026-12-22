@@ -76,8 +76,9 @@ export function showErrorCopy(output, entry, anchor = output) {
 }
 
 // An error is kept in the page's debug log once, when it is first shown;
-// `error` is what it describes, for its stack and cause.
-export function setStatusOutput(output, message, tone, error = null) {
+// `error` is what it describes, for its stack and cause; `detail` adds what
+// the message summarises, such as each failed item's reason.
+export function setStatusOutput(output, message, tone, error = null, detail = null) {
   const shown = output.textContent === message && output.classList.contains(STATUS_CLASSES.error);
   if (output.textContent !== message) output.textContent = message;
   for (const [state, className] of Object.entries(STATUS_CLASSES)) {
@@ -85,7 +86,35 @@ export function setStatusOutput(output, message, tone, error = null) {
     if (output.classList.contains(className) !== enabled) output.classList.toggle(className, enabled);
   }
   if (tone !== "error") showErrorCopy(output, null);
-  else if (!shown) showErrorCopy(output, recordUserError(output.ownerDocument.defaultView, output.id, message, error));
+  else if (!shown) showErrorCopy(output, recordUserError(output.ownerDocument.defaultView, output.id, message, error, detail));
+}
+
+// Runs one change at a time and renders as it starts and ends; `busy()` is true
+// in between, while `render` disables the controls. A control disabled that way
+// gets its focus back; `action` may name where focus goes instead, when its
+// control is gone. `fail` shows an action's error.
+export function createChangeRunner({ document, render, fail }) {
+  let busy = false;
+  async function run(action) {
+    if (busy) return;
+    const trigger = document.activeElement;
+    let next = null;
+    busy = true;
+    render();
+    try {
+      next = await action();
+    } catch (error) {
+      fail(error);
+    } finally {
+      busy = false;
+      render();
+      const focused = document.activeElement;
+      const lost = focused === null || focused === document.body || !focused.isConnected;
+      if (next?.isConnected && (lost || focused === trigger)) next.focus();
+      else if (lost && trigger?.isConnected && !trigger.disabled) trigger.focus();
+    }
+  }
+  return { run, busy: () => busy };
 }
 
 export function reorderSettingsRows(container, ordered) {

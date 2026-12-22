@@ -9,7 +9,7 @@ body.search-shell {
   height: 100%;
 }
 /* search.html holds the page below, search-frame.html, over its whole window
-   (#644): the frame is sandboxed so that Custom JavaScript can run in it. */
+   (#644): the frame is sandboxed so that user scripts can run in it. */
 body.search-shell {
   overflow: hidden;
 }
@@ -39,6 +39,11 @@ body.search-shell {
 }
 .search-shell-header :is(.lookup-enable, .search-template) {
   pointer-events: auto;
+}
+/* While a child popup in the frame lies under the switches, they give way to
+   it (#808): this page is drawn over the frame, popups included. */
+.search-shell-covered :is(.lookup-enable, .search-template) {
+  visibility: hidden;
 }
 html {
   scrollbar-gutter: auto;
@@ -113,7 +118,7 @@ body.search-page {
   font-size: 16px;
   line-height: 1.5;
 }
-.search-button {
+.search-form .search-button {
   flex: 0 0 auto;
   width: var(--search-control-height);
   min-height: var(--search-control-height);
@@ -188,8 +193,10 @@ body.search-page {
   justify-content: flex-end;
 }
 /* The cursor's word, for a screen reader: the searched text's caret does not
-   move with the cursor, so the word is announced here. */
-.search-cursor-word {
+   move with the cursor, so the word is announced here. The end of the Tab
+   order, which hands focus straight to the box, is not seen either. */
+.search-cursor-word,
+.search-wrap {
   position: absolute;
   width: 1px;
   height: 1px;

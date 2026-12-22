@@ -14,6 +14,7 @@ import "./reader-options.js";
 import { createAudioSettingsController } from "./audio-settings.js";
 import { createKeybindSettingsController } from "./keybind-settings.js";
 import { createAnkiTemplateSettingsController } from "./anki-settings.js";
+import { createWordHighlightNoteTypes } from "./word-highlight-note-types.js";
 import { createLocalAudioSetup } from "./local-audio-setup.js";
 import { createBackupSettingsController } from "./backup-settings.js";
 import { createExperimentalSettings } from "./experimental-settings.js";
@@ -31,6 +32,8 @@ import { setStatusOutput, showErrorCopy } from "./settings-dom.js";
 import { HOST_CAPABILITIES, MINING_CAPABILITIES, OVERLAY_MODE } from "./overlay-mode.js";
 import { createRecommendedInstallClient } from "./recommended-install-client.js";
 import { createCustomButtonSettings } from "./custom-button-settings.js";
+import { createUserScriptSettings } from "./user-script-settings.js";
+import { createScriptStore } from "./script-store.js";
 import { createDictionaryNameDrafts } from "./dictionary-name-drafts.js";
 import { createDictionaryGroupController } from "./dictionary-groups.js";
 import { CUSTOM_DICTIONARY_SOURCE_KEY } from "./custom-dictionary.js";
@@ -39,8 +42,8 @@ import {
   attachGroupHandlers, attachLibraryHandlers, bindNameDraft, commitGroups, committing, dictionaries,
   dictionaryLabel, dictionaryState, handleDictionaryStateChange, moveListItem, pendingDictionaryCommits,
   reloadDictionaries, removing, renderChangedDictionaryState, renderDeferredAfterBlur, renderLibraryResetLabel,
-  reprojectDictionaryState, setControlsDisabled, setPendingManagementFocus, settleDictionaryCommits, storedDictionaryState,
-  updateItemById,
+  renderOtherLanguageDictionaries, reprojectDictionaryState, setControlsDisabled, setPendingManagementFocus,
+  settleDictionaryCommits, storedDictionaryState, updateItemById,
 } from "./library-settings.js";
 import {
   attachImportHandlers, attachRecommendedHandlers, importing, installingRecommended,
@@ -84,6 +87,9 @@ const OPTION_SECTIONS = {
   // Backup & restore → Automatic backups → Days kept.
   backup: "Backup & restore",
   advanced: "Advanced",
+  "user-scripts": "User scripts",
+  // A language's own settings (docs/languages.md 7.5).
+  languages: "Languages",
   // Dictionaries → Personal dictionary owns its lookup switches.
   "custom-dictionary": "Personal dictionary",
 };
@@ -92,10 +98,11 @@ const {
   POPUP_THEME_GROUPS, POPUP_RENDERER_IDS, POPUP_THEME_VARIANTS, popupRenderer, DESIGN_OPTION_KEYS, DEFINITION_BLUR_DIRECTIONS,
   DEFINITION_BLUR_REVEALS,
   DEFINITION_BLUR_FREQUENCY_ORDERS, EXPERIMENTAL_FEATURES, WORD_HIGHLIGHT_STYLES, definitionBlurFrequencyDictionary,
-  activationLabel, clampOption, frequencyModeOrder, hasCapability, normaliseCustomButtons, normaliseKanjiSelection,
+  activationLabel, clampOption, frequencyModeOrder, hasCapability, normaliseCustomButtons, normaliseKanjiSelection, normaliseUserScripts,
   normaliseOptions, JAPANESE_PROFILE_ID, OPTION_REQUIREMENTS, languageDescriptor, optionRequirementMet,
-  hasProfiles, projectOptions, profileDescriptor, LANGUAGE_SELECTION_KEY, normaliseLanguageSelection, activeProfileId,
-  profiles: recordProfiles,
+  hasProfiles, projectOptions, projectStoredOptions, profileDescriptor, LANGUAGE_SELECTION_KEY, normaliseLanguageSelection,
+  activeProfileId,
+  languagesEnabled, profilesEnabled, profileUsable, profiles: recordProfiles,
 } = globalThis.HDReaderOptions;
 const STATUS_POLL_MS = 1000;
 // Slower than the boot poll: a failing poll may be failing for a while, and the
@@ -103,6 +110,8 @@ const STATUS_POLL_MS = 1000;
 const STATUS_RETRY_MS = 5000;
 
 const NUMBER_FIELDS = [
+  { key: "videoAudioBitrate", id: "opt-video-audio-bitrate" },
+  { key: "videoImageQuality", id: "opt-video-image-quality" },
   { key: "scanLength", id: "opt-scan-length" },
   { key: "maxResults", id: "opt-max-results" },
   { key: "scanDelayMs", id: "opt-scan-delay" },
@@ -135,6 +144,7 @@ const METADATA_FIELDS = [
   { key: "showPitchAccentText", id: "opt-pitch-text" },
   { key: "showPitchAccentPosition", id: "opt-pitch-position" },
   { key: "showPitchAccentGraph", id: "opt-pitch-graph" },
+  { key: "pitchAccentLongEi", id: "opt-pitch-long-ei" },
   { key: "hidePopupGrammarTags", id: "opt-grammar-tags", inverted: true },
 ];
 const APPEARANCE_CHOICES = [
@@ -186,6 +196,7 @@ let requestCounter = 0;
 let audioController;
 let keybindController;
 let ankiController;
+let wordHighlightNoteTypes;
 let localAudioSetup;
 let sharingController;
 // The address of the Hachidori this install is linked to, or null.
@@ -195,7 +206,12 @@ let backupLifecyclePort = null;
 let backupLifecycleReconnectTimer = null;
 const backupLifecycleTokens = new Set();
 let customButtonController; // NOSONAR: shared with the other Settings modules
+let userScriptController; // NOSONAR: shared with the other Settings modules
+let scriptStoreController; // NOSONAR: shared with the other Settings modules
 let experimentalController;
+// Experimental switches apply in the order they were clicked: turning Multiple
+// languages off first settles the page's edits, and a click meanwhile waits.
+let experimentalToggles = Promise.resolve();
 let memoryController;
 let backingUp = false; // NOSONAR: shared with the other Settings modules
 let settingsSearch;
@@ -203,15 +219,21 @@ let settingsSearch;
 // (docs/languages.md 4.4); the page edits one profile of the record.
 let storedOptionsRecord; // NOSONAR: shared with the other Settings modules
 let languageSelection = { revision: 0, activeProfileId: null, autoSwitch: false }; // NOSONAR: shared with the other Settings modules
-// The Language menu and its dialog (profile-settings.js), loaded once the page
-// has a language registry.
+// Advanced → Languages and the sidebar's language link (profile-settings.js),
+// loaded once the page has a language registry.
 let profileSettings = null;
+// Settings → Profiles (docs/profiles.md 6), loaded once its switch is on.
+let profileListSettings = null;
+let profileListLoading = null;
+const PROFILE_STATUS = "profile-list-status";
 let editedProfileChosen = false;
 // The catalogue entry Design's controls follow, for the pack's display
 // settings (docs/languages.md 11.3), and the module that renders a pack's
 // settings, loaded once a pack declares some (section 7.5).
 let designTheme;
 let languageSettings = null;
+// Advanced → Languages' status, in SECTION_STATUSES once the card exists.
+const LANGUAGE_STATUS = "settings-language-status";
 
 const SECTION_STATUSES = {
   "library-reset-status": { section: "dictionaries", label: "Dictionaries" },
@@ -221,10 +243,12 @@ const SECTION_STATUSES = {
   "options-status": { section: "lookup", label: "Reading" },
   "lookup-counts-reset-status": { section: "lookup", label: "Lookup history" },
   "search-history-status": { section: "advanced", label: "Search history" },
+  "known-words-status": { section: "word-highlighting", label: "Known words" },
   "dict-group-error": { section: "dictionary-groups", label: "Groups" },
   "backup-status": { section: "backup", label: "Backup" },
   "sharing-status": { section: "sharing", label: "Sharing" },
   "debug-info-status": { section: "advanced", label: "Troubleshooting" },
+  "experimental-status": { section: "advanced", label: "Experimental features" },
 };
 let activeSection = "dictionaries"; // NOSONAR: shared with the other Settings modules
 const unseenSectionCompletions = new Set();
@@ -238,11 +262,12 @@ function configureFirefoxUi() {
   element("browser-shortcuts-help").textContent = "Firefox runs these on any page. Popup actions need an open popup."
     + " Change them in Firefox's add-on shortcuts.";
   element("browser-shortcuts-open").textContent = "Change in Firefox";
+  element("custom-javascript-permission").textContent = "Firefox asks before Hachidori can run user scripts. Allow them before using this.";
+  // The notice shows only until Firefox grants them.
   const renderUserScripts = async () => {
     const granted = await chrome.permissions.contains({ permissions: ["userScripts"] }).catch(() => false);
+    element("user-script-permission").hidden = granted;
     element("custom-javascript-allow-row").hidden = granted;
-    element("custom-javascript-permission").textContent = granted ? "Firefox lets Hachidori run user scripts."
-      : "Firefox asks before Hachidori can run user scripts. Allow them before using this.";
   };
   // Firefox prompts only for a request made while it handles the click.
   element("custom-javascript-allow").addEventListener("click", () => {
@@ -253,16 +278,50 @@ function configureFirefoxUi() {
   void renderUserScripts();
 }
 
+// Chrome runs a script's JavaScript once Allow User Scripts is on (Developer
+// mode before Chrome 138); until then the API's methods throw, as
+// custom-javascript.js finds when it registers. The notice shows only while
+// they do, checked again whenever the page comes back from Chrome's own pages,
+// such as Hachidori's details page, which its button opens: extensions may
+// open Chrome's pages but not turn the switch on.
+function configureChromeUserScripts() {
+  element("custom-javascript-allow").textContent = "Open Hachidori's details";
+  element("custom-javascript-allow-row").hidden = false;
+  element("custom-javascript-allow").addEventListener("click", () => {
+    void chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` });
+  });
+  const render = async () => {
+    let allowed;
+    try {
+      await chrome.userScripts.getScripts({ ids: [] });
+      allowed = true;
+    } catch {
+      allowed = false;
+    }
+    element("user-script-permission").hidden = allowed;
+  };
+  window.addEventListener("focus", () => { void render(); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) void render(); });
+  void render();
+}
+
 function configureBrowserUi() {
+  // A host without a user-script world has no Advanced → User scripts.
   if (!HOST_CAPABILITIES.customJavaScript) {
-    const customJavascript = element("custom-javascript");
-    customJavascript.dataset.settingsUnavailable = "true";
-    customJavascript.hidden = true;
+    const section = element("user-scripts");
+    section.dataset.settingsUnavailable = "true";
+    section.hidden = true;
+    document.querySelector('.section-tabs a[href="#user-scripts"]').hidden = true;
+    element("settings-section").querySelector('option[value="user-scripts"]').hidden = true;
+    element("custom-javascript-moved").hidden = true;
   }
   // The search page opens from the browser's shortcuts and toolbar menu,
   // which an overlay host does not have.
   if (!HOST_CAPABILITIES.browserShortcuts) element("search-page-settings").hidden = true;
   if (isFirefox(chrome)) configureFirefoxUi();
+  // An overlay runs them in the page's own world, which needs no switch.
+  else if (HOST_CAPABILITIES.pageWorldUserScripts) element("user-script-permission").hidden = true;
+  else if (HOST_CAPABILITIES.customJavaScript) configureChromeUserScripts();
 }
 
 function sectionHasPendingWork(id) {
@@ -332,9 +391,9 @@ function syncNavigationStatus(id) {
 }
 
 // `error` is the failure an error message describes, for the debug log.
-function setSectionStatus(id, message, tone, completed = false, error = null) {
+function setSectionStatus(id, message, tone, completed = false, error = null, detail = null) {
   const output = element(id);
-  setStatusOutput(output, message, tone, error);
+  setStatusOutput(output, message, tone, error, detail);
   if (completed && SECTION_STATUSES[id].section !== activeSection) unseenSectionCompletions.add(id);
   syncNavigationStatus(id);
 }
@@ -508,28 +567,41 @@ function addressedProfile() {
 
 // The edited profile as the stored record describes it now. It starts as the
 // profile the address names, else the active profile, and changes because of
-// a storage event only when it is removed elsewhere: the page then shows the
-// active profile, discards the drafts kept for the removed one and says so
-// (section 5.3). True when it changed.
+// a storage event only when it is removed elsewhere, or when Multiple
+// languages is turned off elsewhere while it is not the active profile: the
+// page then shows the active profile, discards the drafts kept for the one it
+// left and says so (sections 5.3 and 16.3). True when it changed.
 function followEditedProfile() {
+  // Multiple languages lets Settings show any profile, and Profiles any
+  // Japanese one (docs/profiles.md 4).
+  const editable = profile => profile !== null && (profileUsable(storedOptionsRecord, profile) || profile.id === activeProfile());
   if (!editedProfileChosen) {
     editedProfileChosen = true;
-    const initial = describedProfile(addressedProfile()) ?? describedProfile(activeProfile()) ?? { ...JAPANESE_EDITED_PROFILE };
+    const addressed = describedProfile(addressedProfile());
+    const initial = (editable(addressed) ? addressed : null) ?? describedProfile(activeProfile())
+      ?? { ...JAPANESE_EDITED_PROFILE };
     const changed = initial.id !== editedProfile.id;
     editedProfile = initial;
     return changed;
   }
   const current = describedProfile(editedProfile.id);
-  if (current !== null) {
+  if (editable(current)) {
     editedProfile = current;
     return false;
   }
-  const removed = languageName(editedProfile.language);
+  const left = profileLabel(editedProfile);
   editedProfile = describedProfile(activeProfile()) ?? { ...JAPANESE_EDITED_PROFILE };
   discardProfileDrafts();
-  profileSettings?.announce(`${removed} was removed in another Hachidori page, so Settings now shows ${languageName()}.`
-    + " Unsaved changes made for it were discarded.");
+  const feature = current?.language === "ja" ? "Profiles" : "Multiple languages";
+  const cause = current === null ? `${left} was removed` : `${feature} was turned off`;
+  profileSettings?.announce(`${cause} in another Hachidori page, so Settings now shows ${profileLabel(editedProfile)}.`
+    + ` Unsaved changes made for ${left} were discarded.`);
   return true;
+}
+
+// What Settings calls a profile: its name, else its language (docs/profiles.md 2).
+function profileLabel(profile) {
+  return profile?.name ?? languageName(profile?.language);
 }
 
 // The edits a removed profile kept: option drafts, the personal dictionary
@@ -538,6 +610,9 @@ function discardProfileDrafts() {
   discardPendingOptions();
   element("opt-anki-template-name").value = "";
   customButtonController?.reset();
+  element("known-words-input").value = "";
+  element("known-words-add").disabled = true;
+  setSectionStatus("known-words-status", "");
 }
 
 // Shows the edited profile everywhere this page shows one.
@@ -550,7 +625,7 @@ function renderEditedProfile() {
   renderCurrentOptions();
   ankiController?.render();
   customButtonController?.render();
-  profileSettings?.render();
+  renderProfileCards();
 }
 
 function listOf(items) {
@@ -568,22 +643,24 @@ function readStoredRecords(keys) {
   return chrome.storage.local.get(keys);
 }
 
-// The Language menu chooses the edited profile (section 5.3). Pending option
-// edits are saved first, for the profile they were made for; the three
+// Settings shows chooses the edited profile (section 5.3). Pending option
+// edits are saved first, for the profile they were made for; the
 // editors with explicit saves are saved or discarded by the user first.
-// Resolves with the message to show when the page stays where it is.
-async function chooseEditedProfile(id) {
+// Resolves with the message to show when the page stays where it is; `action`
+// names what the user is doing, for that message.
+async function chooseEditedProfile(id, action = "choosing another language") {
   if (id === editedProfile.id) return null;
   const drafts = [
     customDictionaryDirty() && "the personal dictionary",
     ankiController?.dirty() && "the Template name",
     customButtonController?.dirty() && "the custom button",
+    element("known-words-input").value.trim() && "the pasted known words",
   ].filter(Boolean);
   if (drafts.length > 0) {
-    return `Save or discard your changes to ${listOf(drafts)} before choosing another language.`;
+    return `Save or discard your changes to ${listOf(drafts)} before ${action}.`;
   }
   if (!await settlePendingOptions()) {
-    return "Your changes were not saved. Choose Save my changes or Use saved settings, then choose the language again.";
+    return `Your changes were not saved. Choose Save my changes or Use saved settings before ${action}.`;
   }
   await settleDictionaryCommits();
   if (nameDrafts.hasPendingChanges()) return "Wait for the names you are editing to be saved, then try again.";
@@ -598,23 +675,15 @@ function adoptLanguageSelection(value) {
   // Adopted in commit order whatever the revision: the key can disappear and
   // come back lower (section 4.4).
   languageSelection = normaliseLanguageSelection(value);
-  profileSettings?.render();
+  renderProfileCards();
 }
 
 // Use for lookups activates the edited profile in this browser (section 16.3).
-async function useEditedProfileForLookups() {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const reply = await send("hd_language_selection_write",
-      { baseRevision: languageSelection.revision, activeProfileId: editedProfile.id }, WORKER_TARGET);
-    if (reply.selection) adoptLanguageSelection(reply.selection);
-    if (reply.ok) return;
-    // A conflict means another page chose first; this click still means this language.
-    if (reply.conflict !== true) throw new Error(reply.error || "the language could not be chosen");
-  }
-  throw new Error("the language changed in another page; try again");
+function useEditedProfileForLookups() {
+  return setDefaultProfile(editedProfile.id);
 }
 
-// Reading → Scanning → Switch language automatically (section 16.3).
+// Advanced → Languages → Switch language automatically (section 16.3).
 async function writeAutoSwitch(enabled) {
   const reply = await send("hd_language_selection_write",
     { baseRevision: languageSelection.revision, autoSwitch: enabled }, WORKER_TARGET);
@@ -622,12 +691,103 @@ async function writeAutoSwitch(enabled) {
   if (!reply.ok) throw new Error(reply.error || "the setting could not be saved");
 }
 
-// The Language menu needs the language registry; a page without one is a
+// Advanced → Languages → Language rules (section 8.1), written whole.
+async function writeProfileRules(rules) {
+  const reply = await send("hd_language_selection_write",
+    { baseRevision: languageSelection.revision, rules }, WORKER_TARGET);
+  if (reply.selection) adoptLanguageSelection(reply.selection);
+  if (!reply.ok) throw new Error(reply.error || "the rules could not be saved");
+}
+
+// The sidebar's language link leads to Advanced → Languages' Settings shows,
+// or with Profiles on to the profiles.
+function openLanguages() {
+  const section = profilesEnabled(storedOptionsRecord) ? "profiles" : "languages";
+  if (window.location.hash !== `#${section}`) window.history.pushState(null, "", `#${section}`);
+  showSettingsSection();
+  (section === "profiles" ? element("profile-list")?.querySelector('[aria-pressed="true"]')
+    : element("settings-language-select"))?.focus();
+}
+
+// Makes `profileId` the profile this browser looks words up in when no rule
+// picks another (docs/profiles.md 6).
+async function setDefaultProfile(profileId) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const reply = await send("hd_language_selection_write",
+      { baseRevision: languageSelection.revision, activeProfileId: profileId }, WORKER_TARGET);
+    if (reply.selection) adoptLanguageSelection(reply.selection);
+    if (reply.ok) return;
+    // A conflict means another page chose first; this click still means this profile.
+    if (reply.conflict !== true) throw new Error(reply.error || "the profile could not be chosen");
+  }
+  throw new Error("the profile used for lookups changed in another page; try again");
+}
+
+// A profile's name goes through the options writer with the profile it names
+// (docs/profiles.md 5.2), after this page's pending edits.
+async function renameProfile(profileId, name) {
+  if (!await settlePendingOptions()) throw new Error("Save your changes or use the saved settings first.");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const reply = await send("hd_options_write", { baseRevision: optionsRevision, profileId, options: {}, profileName: name },
+      WORKER_TARGET);
+    if (reply.options) adoptOptions(reply.options);
+    if (reply.ok) return;
+    if (reply.conflict !== true) throw new Error(reply.error || "the profile could not be renamed");
+  }
+  throw new Error("the settings changed in another page; try again");
+}
+
+// Both profile cards follow every change of the records they show.
+function renderProfileCards() {
+  profileSettings?.render();
+  if (profileListSettings !== null) profileListSettings.render();
+  else if (profilesEnabled(storedOptionsRecord) && profileListLoading === null) profileListLoading = loadProfileList();
+}
+
+async function loadProfileList() {
+  const { createProfileListSettings } = await import("./profile-list-settings.js");
+  profileListSettings = createProfileListSettings({ document, element, send, languageName,
+    setStatus: (message, tone = "", error = null) => setSectionStatus(PROFILE_STATUS, message, tone, false, error),
+    readOptionsRecord: () => storedOptionsRecord,
+    readDictionaryState: () => storedDictionaryState,
+    readSelection: () => languageSelection,
+    readEditedProfile: () => editedProfile,
+    readActiveProfileId: activeProfile,
+    chooseEditedProfile,
+    setDefaultProfile,
+    renameProfile,
+    writeRules: writeProfileRules,
+    settleEdits: profileEditsSettled,
+    afterProfileChange: adoptProfileChange,
+  });
+  SECTION_STATUSES[PROFILE_STATUS] = { section: "profiles", label: "Profiles" };
+  profileListSettings.render();
+}
+
+async function profileEditsSettled() {
+  if (!await settlePendingOptions()) throw new Error("Save your changes or use the saved settings first.");
+  await settleDictionaryCommits();
+}
+
+async function adoptProfileChange() {
+  const stored = await chrome.storage.local.get(["options", LANGUAGE_SELECTION_KEY]);
+  adoptLanguageSelection(stored[LANGUAGE_SELECTION_KEY]);
+  adoptOptions(stored.options);
+  await reloadDictionaries();
+  await refreshStatus();
+}
+
+// Advanced → Languages needs the language registry; a page without one is a
 // Japanese-only page (section 5).
 async function loadProfileSettings() {
   if (profileSettings !== null || !globalThis.HDLanguages) return;
   const { createProfileSettings } = await import("./profile-settings.js");
   profileSettings = createProfileSettings({ document, element, send,
+    // The rail's Advanced says so when a message needs attention elsewhere,
+    // such as the edited language's removal in another page.
+    setStatus: (message, tone = "", error = null) => setSectionStatus(LANGUAGE_STATUS, message, tone, false, error),
+    openLanguages,
+    isLinked: () => sharingLinkedAddress !== null,
     readEditedProfile: () => editedProfile,
     readActiveProfileId: activeProfile,
     readOptionsRecord: () => storedOptionsRecord,
@@ -639,31 +799,27 @@ async function loadProfileSettings() {
     chooseEditedProfile,
     useEditedProfileForLookups,
     writeAutoSwitch,
-    settleEdits: async () => {
-      if (!await settlePendingOptions()) throw new Error("Save your changes or use the saved settings first.");
-      await settleDictionaryCommits();
-    },
-    afterProfileChange: async () => {
-      const stored = await chrome.storage.local.get(["options", LANGUAGE_SELECTION_KEY]);
-      adoptLanguageSelection(stored[LANGUAGE_SELECTION_KEY]);
-      adoptOptions(stored.options);
-      await reloadDictionaries();
-      await refreshStatus();
-    },
+    writeRules: writeProfileRules,
+    settleEdits: profileEditsSettled,
+    afterProfileChange: adoptProfileChange,
   });
+  SECTION_STATUSES[LANGUAGE_STATUS] = { section: "languages", label: "Languages" };
   profileSettings.render();
+  if (activeSection === "languages") profileSettings.refresh();
+  await renderPackSettings();
 }
 
-// A pack's own settings in Reading and Design (section 7.5); the Japanese pack
-// declares none, so a Japanese profile's page has neither fieldset.
+// A pack's own settings under Advanced → Languages (section 7.5); the Japanese
+// pack declares none, so a Japanese profile's page has neither fieldset.
 async function renderPackSettings() {
+  if (profileSettings === null) return;
   const descriptor = hasProfiles(storedOptionsRecord) ? languageDescriptor(editedProfile.language) : null;
   const declared = Array.isArray(descriptor?.settings) && descriptor.settings.length > 0;
   if (!declared && languageSettings === null) return;
   languageSettings ??= await import("./language-settings.js");
   languageSettings.renderLanguageSettings({ document, descriptor: declared ? descriptor : null,
     name: languageName(), values: options.packSettings ?? {},
-    presentation: designTheme?.language?.presentation === true,
+    presentation: designTheme?.language?.presentation === true, themeName: designTheme?.name ?? null,
     onChange(id, value) {
       options.packSettings = { ...options.packSettings, [id]: value };
       writeOptions();
@@ -719,15 +875,18 @@ function showSettingsSection(focus = false) {
   updateDesignPreview();
   updateAudioSettings();
   updateAnkiSettings();
+  updateWordHighlightSettings();
   updateKeybindSettings();
   updateBackupSettings();
   updateSharingSettings();
   void renderSearchHistory();
   if (activeSection === "advanced") refreshAdvancedMemory();
+  if (activeSection === "languages") profileSettings?.refresh();
   if (activeSection === "design") {
     customButtonController ??= createCustomButtonSettings({ document,
       readButtons: () => options.customButtons,
       readTemplates: () => options.anki.templates,
+      readAudioSources: () => options.audioSources,
       saveButtons: buttons => {
         options.customButtons = normaliseCustomButtons(buttons);
         options.customLinks = options.customButtons.filter(button => button.type === "link")
@@ -736,6 +895,24 @@ function showSettingsSection(focus = false) {
       },
     });
     customButtonController.render();
+  }
+  // Your scripts and the Script Store below them save the one list of
+  // packages, so a save from either redraws both.
+  const readScripts = () => options.userScripts;
+  const saveScripts = (scripts) => {
+    options.userScripts = normaliseUserScripts(scripts);
+    writeOptions();
+    userScriptController?.render();
+    scriptStoreController?.render();
+  };
+  if (activeSection === "user-scripts") {
+    userScriptController ??= createUserScriptSettings({ document, readScripts, saveScripts,
+      readUpdates: () => scriptStoreController?.updates() ?? new Map(),
+      applyUpdate: script => scriptStoreController?.updateScript(script.id) });
+    scriptStoreController ??= createScriptStore({ document, fetch: (...args) => window.fetch(...args), readScripts, saveScripts,
+      onCatalogue: () => userScriptController.render() });
+    userScriptController.render();
+    scriptStoreController.render();
   }
   if (activeSection === "custom-dictionary" && !customEditorLoaded) void loadCustomDictionarySource();
   if (window.location.hash === "#settings-content") element("settings-content").focus();
@@ -783,8 +960,12 @@ function updateKeybindSettings() {
     openBrowserShortcuts: () => (typeof chrome.commands.openShortcutSettings === "function"
       ? chrome.commands.openShortcutSettings() : chrome.tabs.create({ url: "chrome://extensions/shortcuts" })),
     browserShortcutsAvailable: HOST_CAPABILITIES.browserShortcuts,
-    // Toggle option offers what the edited profile's language has (docs/languages.md 7.3).
+    // Toggle option offers what the edited profile's language has (docs/languages.md 7.3),
+    // and Switch to the next language is offered once the records have profiles and
+    // Multiple languages is on (16.2, 16.3).
     optionAvailable, languageName: () => languageName(),
+    actionAvailable: action => action !== "switchLanguage"
+      || (hasProfiles(storedOptionsRecord) && languagesEnabled(storedOptionsRecord)),
   });
   keybindController.render();
 }
@@ -793,7 +974,6 @@ function updateAnkiSettings() {
   if (activeSection !== "anki" || optionsRevision < 0) return;
   ankiController ??= createAnkiTemplateSettingsController({ document, readAnki: () => options.anki,
     capabilities: MINING_CAPABILITIES,
-    readExperimental: () => options.experimental,
     // The edited profile's language decides which markers, note-type
     // families and field-name suggestions Anki offers (docs/languages.md 12).
     readProfile: () => editedProfile,
@@ -803,17 +983,34 @@ function updateAnkiSettings() {
       customButtonController?.render();
       writeOptions();
     },
-    send: async (type, fields) => {
-      // Linked checks cannot forward draft endpoint credentials or mappings.
-      // Commit them to the host first, then let the host read its saved copy.
-      if (["hd_anki_discover", "hd_anki_setup"].includes(type) && sharingLinkedAddress !== null) {
-        await flushOptionsUntilIdle();
-      }
-      // Every Anki request is for the edited profile's Templates (docs/languages.md 5.4).
-      return send(type, { ...fields, ...profileFields() }, WORKER_TARGET);
-    },
+    send: sendAnkiRequest,
   });
   ankiController.render();
+}
+
+async function sendAnkiRequest(type, fields) {
+  // Linked checks cannot forward draft endpoint credentials or mappings.
+  // Commit them to the host first, then let the host read its saved copy.
+  if (["hd_anki_discover", "hd_anki_setup"].includes(type) && sharingLinkedAddress !== null) {
+    await flushOptionsUntilIdle();
+  }
+  // Every Anki request is for the edited profile's Templates (docs/languages.md 5.4).
+  return send(type, { ...fields, ...profileFields() }, WORKER_TARGET);
+}
+
+// Reading → Word highlighting → Other note types (#700) asks Anki for its note
+// types and their fields at the saved address.
+function updateWordHighlightSettings() {
+  if (activeSection !== "word-highlighting" || optionsRevision < 0) return;
+  wordHighlightNoteTypes ??= createWordHighlightNoteTypes({ document,
+    readNoteTypes: () => options.wordHighlightNoteTypes,
+    editNoteTypes: (noteTypes) => {
+      options.wordHighlightNoteTypes = noteTypes;
+      writeOptions();
+    },
+    send: (type, fields) => sendAnkiRequest(type, { ...fields, apiKey: options.anki.apiKey, url: options.anki.url }),
+  });
+  wordHighlightNoteTypes.render();
 }
 
 // While linked, imported archives go to the host and backups belong to it; the notices say so.
@@ -847,7 +1044,7 @@ async function downloadDebugInfo() {
     const report = await collectDebugInfo({ chrome, window, send,
       targets: { worker: WORKER_TARGET, sharing: SHARING_TARGET, anki: ANKI_TARGET }, context: {
         overlayMode: OVERLAY_MODE, hostCapabilities: HOST_CAPABILITIES, miningCapabilities: MINING_CAPABILITIES,
-        linkedTo: sharingLinkedAddress, activeSection, lastEngineStatus, effectiveOptions: options,
+        linkedTo: sharingLinkedAddress, activeSection, editedProfile, languageSelection, lastEngineStatus, effectiveOptions: options,
         busy: { importing, installingRecommended, updating, removing, committing, customLoading, customSaving,
           backingUp, pendingDictionaryCommits, savingOptions: savingOptions !== null },
         statuses: Object.fromEntries(Object.keys(SECTION_STATUSES).map(id => [id, element(id).textContent])),
@@ -877,10 +1074,46 @@ function updateSharingSettings() {
   sharingController.start();
 }
 
-async function toggleExperimental(id, enabled) {
+function toggleExperimental(id, enabled) {
+  experimentalToggles = experimentalToggles.then(() => applyExperimentalToggle(id, enabled));
+  return experimentalToggles;
+}
+
+async function applyExperimentalToggle(id, enabled) {
+  setSectionStatus("experimental-status", "");
+  if (options.experimental[id] === enabled) {
+    renderExperimentalSettings();
+    return;
+  }
+  if ((id === "multipleLanguages" || id === "profiles") && !enabled) {
+    const refused = await showLookupLanguageFirst(id);
+    if (refused !== null) {
+      setSectionStatus("experimental-status", refused, "error");
+      // The switch shows the stored flag again.
+      renderExperimentalSettings();
+      return;
+    }
+  }
   options.experimental = { ...options.experimental, [id]: enabled };
   renderExperimentalSettings();
   writeOptions();
+}
+
+// Turning Multiple languages off returns lookups to Japanese (docs/languages.md
+// 16.3), and turning Profiles off to the Japanese profile (docs/profiles.md
+// 4), so Settings first shows it unless the profile it shows stays usable,
+// saving the edits made for the one it showed. Resolves with the message to
+// show when the switch stays on.
+async function showLookupLanguageFirst(id) {
+  if (!hasProfiles(storedOptionsRecord)) return null;
+  const after = { ...storedOptionsRecord, experimental: { ...options.experimental, [id]: false } };
+  if (profileUsable(after, editedProfile)) return null;
+  if (describedProfile(JAPANESE_PROFILE_ID) === null) {
+    return "Japanese is not one of your languages, so lookups would have no language. Add Japanese in Advanced"
+      + " → Languages first.";
+  }
+  const feature = EXPERIMENTAL_FEATURES.find(entry => entry.id === id);
+  return chooseEditedProfile(JAPANESE_PROFILE_ID, `turning off ${feature.label}`);
 }
 
 function renderExperimentalSettings() {
@@ -961,7 +1194,7 @@ function updateBackupSettings() {
       if (importing || installingRecommended || updating || removing || committing || customLoading || customSaving || pendingDictionaryCommits > 0) {
         throw new Error("Wait for the current dictionary operation to finish, then try again.");
       }
-      if (customDictionaryDirty() || customButtonController?.dirty() || ankiController?.dirty()
+      if (customDictionaryDirty() || customButtonController?.dirty() || userScriptController?.dirty() || ankiController?.dirty()
           || savingOptions !== null || optionsEditRevision !== null
           || Object.keys(pendingOptions).length > 0 || savingSchedule !== null || pendingSchedule !== null
           || nameDrafts.hasPendingChanges()) {
@@ -969,6 +1202,15 @@ function updateBackupSettings() {
       }
     },
     setBusy(value) { backingUp = value; setControlsDisabled(importing); },
+    readSettings: () => savedOptions,
+    // A settings file replaces the edited profile's settings and the shared
+    // ones through the ordinary options write, which prunes selections (#793).
+    async writeSettings(options) {
+      const reply = await send("hd_options_write", { baseRevision: optionsRevision,
+        options: projectStoredOptions(options), ...profileFields() }, WORKER_TARGET);
+      if (reply.options) adoptOptions(reply.options);
+      if (!reply.ok) throw new Error(reply.error || "The settings could not be imported.");
+    },
     status: (message, tone, completed, error) => setSectionStatus("backup-status", message, tone, completed, error),
     async refresh() {
       const stored = await chrome.storage.local.get(["options", "dictionaryUpdates", CUSTOM_DICTIONARY_SOURCE_KEY]);
@@ -1261,7 +1503,8 @@ function attachHandlers() {
   window.addEventListener("beforeunload", (event) => {
     if (!importing && !backingUp && pendingDictionaryCommits === 0 && savingOptions === null && optionsEditRevision === null
         && Object.keys(pendingOptions).length === 0 && savingSchedule === null && pendingSchedule === null
-        && !nameDrafts.hasPendingChanges() && !customButtonController?.dirty() && !ankiController?.dirty()) {
+        && !nameDrafts.hasPendingChanges() && !customButtonController?.dirty() && !userScriptController?.dirty()
+        && !ankiController?.dirty()) {
       return;
     }
     // Leaving can revoke an import's blob URL or discard a queued settings draft.
@@ -1296,13 +1539,14 @@ function adoptOptions(value) {
   }
   savedOptions = projectEditedOptions(value);
   renderCurrentOptions();
-  profileSettings?.render();
+  renderProfileCards();
   return true;
 }
 
 function handleOptionsChange(change) {
   adoptOptions(change.newValue);
   renderLibraryResetLabel();
+  renderOtherLanguageDictionaries();
 }
 
 function renderSetupResume(value) {
@@ -1334,9 +1578,9 @@ function handleStorageChange(changes, area) {
   if (changes.dictionaryState && !handleDictionaryStateChange(changes.dictionaryState)) {
     return;
   }
-  // The Language dialog counts each language's dictionaries and lists the
+  // Advanced → Languages counts each language's dictionaries and lists the
   // languages held without a profile.
-  if (changes.dictionaryState) profileSettings?.render();
+  if (changes.dictionaryState) renderProfileCards();
   if (changes.options || changes.dictionaryState || changes[CUSTOM_DICTIONARY_SOURCE_KEY] || changes.lookupStats
       || changes.wordStatusOverrides) profileSettings?.recordsChanged();
   if (changes.options) {
@@ -1354,7 +1598,12 @@ function renderMiningCapabilityHelp() {
   element("audio-mining-help").hidden = MINING_CAPABILITIES.browserSpeech;
 }
 
+function renderInstalledVersion() {
+  element("installed-version").textContent = `Hachidori ${chrome.runtime.getManifest().version}`;
+}
+
 async function start() {
+  renderInstalledVersion();
   configureBrowserUi();
   renderMiningCapabilityHelp();
   element("custom-buttons-settings").disabled = false;
@@ -1396,8 +1645,8 @@ export {
   renderEngineStatus, renderExperimentalSettings, renderLanguageCapabilities, renderLowMemoryMode, renderPackSettings,
   savedOptions, scheduleStatusPoll, send, storedOptionsRecord,
   setSectionStatus, setStatus, sharingLinkedAddress, syncNavigationStatus, TARGET, themeStore, UPDATE_TARGET,
-  updateAnkiSettings, updateAudioSettings, updateDesignPreview, updateKeybindSettings,
-  WORD_HIGHLIGHT_SWITCHES, WORKER_TARGET
+  scriptStoreController, updateAnkiSettings, updateAudioSettings, updateDesignPreview, updateKeybindSettings, userScriptController,
+  updateWordHighlightSettings, WORD_HIGHLIGHT_SWITCHES, WORKER_TARGET
 };
 
 await start();

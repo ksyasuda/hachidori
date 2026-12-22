@@ -13,10 +13,11 @@ import { lookupAnkiIndex, lookupAnkiIndexMany } from "./anki-index.js";
 import { ANKI_INDEX_KEY, createAnkiDuplicateIndex } from "./anki-index-cache.js";
 import { assertBackupSnapshot, assertRestoredProfileRecords, backupRevisions } from "./backup-state.js";
 import { AUTOMATIC_BACKUPS_KEY, automaticBackupStore, validAutomaticBackups } from "./backup-automatic.js";
+import { createMcpHost } from "./mcp-host.js";
 import { API_REQUESTS } from "./api-host.js";
 import { SHARING_LOCAL_STATE_KEY } from "./sharing-client.js";
 import {
-  LINKED_ANKI_CAPABILITY, LINKED_IMPORT_TARGET, allowLinkedAnkiDiscoveryRequest, allowLinkedAnkiRequest,
+  MCP_TARGET, LINKED_ANKI_CAPABILITY, LINKED_IMPORT_TARGET, allowLinkedAnkiDiscoveryRequest, allowLinkedAnkiRequest,
   allowLinkedAnkiSetupRequest, allowLinkedImportRequest, forwardableRequest,
 } from "./sharing-protocol.js";
 import {
@@ -53,9 +54,12 @@ import {
   hasProfiles, hasDictionaryProfiles, optionProfiles, applyOptionsPatch, projectDictionaryState, profileError,
   requestProfileId, profileLanguages, assertPersonalPlacement, assertOrdinaryPersonalTransition,
   assertProfileDictionaryState, profileDictionaryCommit,
-  profileViewCommit, languageDescriptor, LANGUAGE_SELECTION_KEY, normaliseLanguageSelection,
+  profileViewCommit, languageDescriptor, LANGUAGE_SELECTION_KEY, normaliseLanguageSelection, normaliseProfileRules,
+  DICTIONARY_STATE_PROFILES_SCHEMA_VERSION, LANGUAGE_CODE,
 } from "./background-core.js";
-import { trackAnkiOperation, readAnkiOptions, readAnkiProfile, sendAnkiRequest, answerAnkiRequest } from "./background-anki.js";
+import {
+  trackAnkiOperation, readAnkiOptions, readAnkiOptionsAndProfile, readAnkiProfile, sendAnkiRequest, answerAnkiRequest,
+} from "./background-anki.js";
 import {
   getBackupDownloads, assertBackupEngineSender, readBackupPayload, automaticBackupSummary, relayEngineRequest,
 } from "./background-backup.js";
@@ -65,6 +69,8 @@ import {
   stateStore, getSharingClient, forwardToHost, compatibleLinkedWorkerMessage, forwardWorkerRequest,
 } from "./background-sharing.js";
 import { alarms, sharingReady } from "./background.js";
+
+const { profileName } = globalThis.HDReaderOptions;
 
 let ankiGateway, ankiMining, ankiDuplicateIndex;
 
@@ -183,7 +189,7 @@ async function requestLanguage(message, store = chrome.storage.local) {
 // page names its profile, and a request that names neither means Japanese.
 function customRequestLanguage(message, storedOptions) {
   if (message.language !== undefined) {
-    if (typeof message.language !== "string" || !/^[a-z]{2,3}$/u.test(message.language)) {
+    if (typeof message.language !== "string" || !LANGUAGE_CODE.test(message.language)) {
       throw new TypeError("the custom dictionary request named an invalid language");
     }
     return message.language;
@@ -194,7 +200,7 @@ function customRequestLanguage(message, storedOptions) {
 
 // A schema-2 state body as a stored state, so it can be projected.
 function profileStateOf(body, revision) {
-  return { schemaVersion: 2, revision, dictionaries: body.dictionaries, profiles: body.profiles };
+  return { schemaVersion: DICTIONARY_STATE_PROFILES_SCHEMA_VERSION, revision, dictionaries: body.dictionaries, profiles: body.profiles };
 }
 
 // The engine's commit of a whole schema-2 record (docs/languages.md 5.2):
@@ -221,44 +227,46 @@ async function wholeStateCas(message, store) {
 }
 
 const PROFILE_RECORD_KEYS = [OPTIONS_KEY, DICTIONARY_STATE_KEY, CUSTOM_DICTIONARY_SOURCE_KEY, LOOKUP_STATS_KEY,
-  WORD_STATUS_OVERRIDES_KEY, LANGUAGE_SELECTION_KEY, SETUP_STATE_KEY];
+  WORD_STATUS_OVERRIDES_KEY, LANGUAGE_SELECTION_KEY];
 
 // The options a profile request leaves: a profile added after the ones there
-// are, copying the settings of `copyFrom` (section 6.3), or the only profile
-// at first run, holding the stored profile keys; or a profile removed.
+// are, copying the settings of `copyFrom` (section 6.3), or a profile removed.
 function profileRequestOptions(message, stored, language) {
   if (message.action === "add") return addedProfileOptions(message, stored, language);
   if (message.action !== "remove") throw new Error("unknown profile request");
   return removedProfileOptions(message, stored[OPTIONS_KEY], language);
 }
 
+// A new language's profile has the language's code as its id and starts from
+// the copied profile's language-free settings (docs/languages.md 6.3). A
+// profile request that names its own `profileId` instead copies a profile of
+// the same language whole, under that id and `name` (docs/profiles.md 5.1).
 function addedProfileOptions(message, stored, language) {
   const storedOptions = stored[OPTIONS_KEY];
   const descriptor = languageDescriptor(language);
   if (descriptor === null) throw profileError(`This Hachidori has no pack for ${language}.`, "language-unknown");
-  const added = source => ({ id: language, language, settings: newProfileSettings(source.settings, descriptor),
-    packSettings: packSettingDefaults(descriptor) });
-  if (message.firstRun === true) {
-    assertAtFirstRun(stored, descriptor);
-    return { ...optionsWithProfiles(storedOptions), profiles: [added(optionProfiles(storedOptions)[0])] };
-  }
   const record = optionsWithProfiles(storedOptions);
+  const source = record.profiles.find(profile => profile.id === (message.copyFrom ?? JAPANESE_PROFILE_ID));
+  if (source === undefined) throw profileError("The profile to copy settings from was removed.", "profile-missing");
+  if (message.profileId !== undefined) return copiedProfileOptions(message, record, source, language);
   if (record.profiles.some(profile => profile.language === language)) {
     throw profileError(`${descriptor.name} is already one of your languages.`, "language-present");
   }
-  const source = record.profiles.find(profile => profile.id === (message.copyFrom ?? JAPANESE_PROFILE_ID));
-  if (source === undefined) throw profileError("The language to copy settings from was removed.", "profile-missing");
-  return { ...record, profiles: [...record.profiles, added(source)] };
+  return { ...record, profiles: [...record.profiles, { id: language, language,
+    settings: newProfileSettings(source.settings, descriptor), packSettings: packSettingDefaults(descriptor) }] };
 }
 
-// Still at the start (section 16.1): unlinked, setup at its welcome card,
-// the single-profile shape and no packages, judged on this snapshot.
-function assertAtFirstRun(stored, descriptor) {
-  const setup = normaliseSetupState(stored[SETUP_STATE_KEY]);
-  if (hasProfiles(stored[OPTIONS_KEY]) || setup?.stage !== "welcome"
-      || (stored[DICTIONARY_STATE_KEY]?.dictionaries?.length ?? 0) > 0) {
-    throw profileError(`Hachidori is already set up. Add ${descriptor.name} in Settings.`, "already-set-up");
+function copiedProfileOptions(message, record, source, language) {
+  const id = message.profileId;
+  if (typeof id !== "string" || id === "" || LANGUAGE_CODE.test(id) || record.profiles.some(profile => profile.id === id)) {
+    throw new TypeError("the profile request named an invalid new profile id");
   }
+  if (source.language !== language) throw new TypeError("a copied profile keeps its language");
+  const name = profileName(message.name);
+  // A JSON copy is exactly what storage keeps of the settings.
+  const settings = JSON.parse(JSON.stringify(source.settings)); // NOSONAR: a JSON copy is the stored form
+  return { ...record, profiles: [...record.profiles, { id, language, ...(name === null ? {} : { name }), settings,
+    packSettings: { ...source.packSettings } }] };
 }
 
 function removedProfileOptions(message, storedOptions, language) {
@@ -273,6 +281,20 @@ function removedProfileOptions(message, storedOptions, language) {
     throw profileError(PROFILE_REMOVED, "profile-missing");
   }
   if (record.profiles.length === 1) throw new Error("The last language cannot be removed.");
+  const removed = record.profiles.find(profile => profile.id === message.profileId);
+  const siblings = record.profiles.some(profile => profile.id !== removed.id && profile.language === removed.language);
+  // The `ja` profile is the Japanese one older code, linked browsers and the
+  // Relay API know, so its copies go first (docs/profiles.md 5.3).
+  if (siblings && removed.id === JAPANESE_PROFILE_ID) {
+    throw profileError("Remove the other Japanese profiles first: this one is the Japanese profile linked browsers and"
+      + " other apps use.", "profile-original");
+  }
+  // The personal dictionary, counts and marks belong to the language, which
+  // another profile still reads in.
+  if (siblings && message.erase === true) {
+    throw profileError("Another profile still uses this language, so its personal dictionary, lookup counts and marked"
+      + " words are kept.", "language-in-use");
+  }
   return { ...record, profiles: record.profiles.filter(profile => profile.id !== message.profileId) };
 }
 
@@ -280,21 +302,8 @@ function removedProfileOptions(message, storedOptions, language) {
 function profileCasLanguage(message, storedOptions) {
   const named = message.profileId === undefined ? null : profileLanguages(storedOptions).get(message.profileId);
   const language = message.action === "remove" && named !== undefined && named !== null ? named : message.language;
-  if (typeof language !== "string" || !/^[a-z]{2,3}$/u.test(language)) throw new TypeError("the language request named no language");
+  if (typeof language !== "string" || !LANGUAGE_CODE.test(language)) throw new TypeError("the language request named no language");
   return language;
-}
-
-// First-run requests that leave the records as they are: a choice whose
-// reply was lost is already the only profile, and Japanese at first run is
-// the Japanese-only installation there already is (sections 4.5, 16.1).
-function firstRunUnchanged(message, storedOptions, language, current) {
-  if (message.action !== "add" || message.firstRun !== true) return null;
-  const existing = optionProfiles(storedOptions);
-  if (hasProfiles(storedOptions) && existing.length === 1 && existing[0].language === language) {
-    return { state: current, converted: false, languages: [language] };
-  }
-  if (language === JAPANESE_PROFILE_ID && !hasProfiles(storedOptions)) return { state: current, converted: true };
-  return null;
 }
 
 // The request that first gives the records profiles also adds each
@@ -363,11 +372,15 @@ function convertedBackRemovals(values, document, stored) {
 // the language back later does not make it active again.
 function selectionAfterRemoval(stored, profileId, options) {
   const selection = stored[LANGUAGE_SELECTION_KEY];
-  const current = normaliseLanguageSelection(selection);
-  if (selection === undefined || profileId === undefined || current.activeProfileId !== profileId) return {};
+  if (selection === undefined || profileId === undefined) return {};
+  const { rules = [], ...current } = normaliseLanguageSelection(selection);
+  const kept = rules.filter(rule => rule.profileId !== profileId);
+  if (current.activeProfileId !== profileId && kept.length === rules.length) return {};
   const left = optionProfiles(options);
-  const next = left.find(profile => profile.id === JAPANESE_PROFILE_ID)?.id ?? left[0]?.id ?? null;
-  return { [LANGUAGE_SELECTION_KEY]: { ...current, revision: current.revision + 1, activeProfileId: next } };
+  const activeProfileId = current.activeProfileId === profileId
+    ? left.find(profile => profile.id === JAPANESE_PROFILE_ID)?.id ?? left[0]?.id ?? null : current.activeProfileId;
+  return { [LANGUAGE_SELECTION_KEY]: { ...current, revision: current.revision + 1, activeProfileId,
+    ...(kept.length === 0 ? {} : { rules: kept }) } };
 }
 
 async function removeErasedLookupRows() {
@@ -396,8 +409,6 @@ async function profileCas(message) {
     return { ok: false, conflict: true, error: "the dictionary state changed while the language was being changed", state: current };
   }
   const language = profileCasLanguage(message, stored[OPTIONS_KEY]);
-  const unchanged = firstRunUnchanged(message, stored[OPTIONS_KEY], language, current);
-  if (unchanged !== null) return unchanged;
   const options = profileRequestOptions(message, stored, language);
   const languages = profileLanguages(options);
   assertProfileDictionaryState(message.state, options);
@@ -588,6 +599,14 @@ const WORKER_HANDLERS = {
     if (next !== stored) await writeLocalState({ [WORD_STATUS_OVERRIDES_KEY]: next });
     return { revision: normaliseWordStatusOverrides(next).revision };
   },
+  // The textbox uses the same serialized, language-specific record as the popup.
+  async hd_known_words_add(message) {
+    const language = message.profileId === undefined ? JAPANESE_PROFILE_ID : await requestLanguage(message);
+    const stored = (await chrome.storage.local.get(WORD_STATUS_OVERRIDES_KEY))[WORD_STATUS_OVERRIDES_KEY];
+    const { record, added } = globalThis.HDWordStatusOverrides.withKnownWords(stored, language, message.text);
+    if (record !== stored) await writeLocalState({ [WORD_STATUS_OVERRIDES_KEY]: record });
+    return { revision: normaliseWordStatusOverrides(record).revision, added };
+  },
   async hd_backup_download(message, sender) {
     if (sender.id !== chrome.runtime.id || sender.url?.split(/[?#]/u)[0] !== chrome.runtime.getURL("settings.html")) {
       throw new Error("Backup downloads are available only from Hachidori Settings.");
@@ -743,7 +762,10 @@ const WORKER_HANDLERS = {
   async hd_state_read(message, sender) {
     const { state, legacyDictionaries, options } = await readDictionaryStorage(false, stateStore(sender));
     if (!hasProfiles(options)) return { state, legacyDictionaries };
-    return { state, legacyDictionaries, languages: [...new Set(profileLanguages(options).values())] };
+    const languages = profileLanguages(options);
+    // Each profile's language, which places its personal package (docs/profiles.md 5.1).
+    return { state, legacyDictionaries, languages: [...new Set(languages.values())],
+      profileLanguages: Object.fromEntries(languages) };
   },
 
   async hd_state_cas(message, sender) {
@@ -924,8 +946,9 @@ const WORKER_HANDLERS = {
     return profileCas(message);
   },
 
-  // The installation-local active profile and automatic switching (section
-  // 4.4). Never forwarded to a sharing host: each browser chooses its own.
+  // The installation-local active profile, automatic switching and profile
+  // rules (section 4.4). Never forwarded to a sharing host: each browser
+  // chooses its own.
   async hd_language_selection_write(message) {
     const stored = await chrome.storage.local.get([LANGUAGE_SELECTION_KEY, OPTIONS_KEY]);
     if (!hasProfiles(stored[OPTIONS_KEY])) throw new Error("Add a second language before choosing one.");
@@ -936,17 +959,24 @@ const WORKER_HANDLERS = {
     if (message.baseRevision !== current.revision) {
       return { ok: false, conflict: true, error: "The language changed in another page.", selection: current };
     }
-    if (message.activeProfileId !== undefined
-        && !optionProfiles(stored[OPTIONS_KEY]).some(profile => profile.id === message.activeProfileId)) {
+    const profileIds = new Set(optionProfiles(stored[OPTIONS_KEY]).map(profile => profile.id));
+    if (message.activeProfileId !== undefined && !profileIds.has(message.activeProfileId)) {
       throw profileError(PROFILE_REMOVED, "profile-missing");
     }
     if (message.autoSwitch !== undefined && typeof message.autoSwitch !== "boolean") {
       throw new TypeError("the language selection write carried an invalid automatic switch");
     }
+    const rules = message.rules === undefined ? current.rules ?? [] : normaliseProfileRules(message.rules);
+    // Rules arrive in their stored shape, which Settings writes whole.
+    if (message.rules !== undefined && JSON.stringify(rules) !== JSON.stringify(message.rules)) {
+      throw new TypeError("the language selection write carried an invalid rule");
+    }
+    if (rules.some(rule => !profileIds.has(rule.profileId))) throw profileError(PROFILE_REMOVED, "profile-missing");
     const next = { revision: current.revision + 1, activeProfileId: message.activeProfileId ?? current.activeProfileId,
-      autoSwitch: message.autoSwitch ?? current.autoSwitch };
+      autoSwitch: message.autoSwitch ?? current.autoSwitch, ...(rules.length === 0 ? {} : { rules }) };
     if (stored[LANGUAGE_SELECTION_KEY] !== undefined && next.activeProfileId === current.activeProfileId
-        && next.autoSwitch === current.autoSwitch) return { selection: current };
+        && next.autoSwitch === current.autoSwitch
+        && JSON.stringify(rules) === JSON.stringify(current.rules ?? [])) return { selection: current };
     await writeLocalState({ [LANGUAGE_SELECTION_KEY]: next });
     return { selection: next };
   },
@@ -992,9 +1022,9 @@ const WORKER_HANDLERS = {
   // storage listener below pushes later changes to it.
   async hd_engine_config(message, sender) {
     if (!engineSender(sender)) throw new Error("The engine configuration is read only by the dictionary engine host.");
-    const stored = await chrome.storage.local.get(OPTIONS_KEY);
+    const stored = await stateStore(sender).get(OPTIONS_KEY);
     const { lowMemoryMode, dictionaryEntryStorage, dictionaryIndexStorage, useLessRamByDefault } = normaliseOptions(stored[OPTIONS_KEY]);
-    return { lowMemoryMode, dictionaryEntryStorage, dictionaryIndexStorage, useLessRamByDefault };
+    return { lowMemoryMode, dictionaryEntryStorage, dictionaryIndexStorage, useLessRamByDefault, linked: sharingLinked };
   },
 
   async hd_setup_record(message, sender) {
@@ -1171,6 +1201,7 @@ function getAnkiMining() {
     ankiMining = createAnkiWorkerService({ gateway: ankiGateway,
       readOptions: readAnkiOptions,
       readProfile: readAnkiProfile,
+      readOptionsAndProfile: readAnkiOptionsAndProfile,
       duplicateIndex: getAnkiDuplicateIndex(),
       // The dictionaries of the profile a note is for (docs/languages.md 5.4).
       readDictionaries: async profileId => {
@@ -1282,6 +1313,19 @@ function assertOwnStateWrite(sender) {
   }
 }
 
+let mcpHost;
+function getMcpHost() {
+  mcpHost ??= createMcpHost({
+    read: () => chrome.storage.local.get([OPTIONS_KEY, DICTIONARY_STATE_KEY, LANGUAGE_SELECTION_KEY]),
+    writeOptions: message => WORKER_HANDLERS.hd_options_write(message),
+    writeSelection: message => WORKER_HANDLERS.hd_language_selection_write(message),
+    userScripts: () => chrome.userScripts.getScripts(),
+    themes: async () => (await fetch(chrome.runtime.getURL("vendor/themes/index.json"))).json(),
+    version: chrome.runtime.getManifest().version,
+  });
+  return mcpHost;
+}
+
 async function dispatchSharedRequest(message, clientId, capabilities = []) {
   const sender = {
     id: chrome.runtime.id,
@@ -1295,6 +1339,9 @@ async function dispatchSharedRequest(message, clientId, capabilities = []) {
   };
   try {
     switch (message.target) {
+      case MCP_TARGET:
+        ordinary();
+        return workerReply(message, await serialiseStorage(() => getMcpHost()(message)));
       case TARGET:
         if (API_REQUESTS.has(message.type)) return await getApiHost()(message);
         ordinary();

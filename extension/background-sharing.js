@@ -7,8 +7,9 @@ import { SHARING_KEY, createSharingHost } from "./sharing-host.js";
 import { createApiHost } from "./api-host.js";
 import { NOT_REACHABLE, SHARING_LOCAL_STATE_KEY, createSharingClient } from "./sharing-client.js";
 import {
-  API_CAPABILITY, API_CLIENT_ORIGIN, FORWARDED_REQUESTS, LANGUAGE_PROFILES_CAPABILITY, LANGUAGE_PROFILES_OPT_IN,
+  MCP_CAPABILITY, API_CAPABILITY, API_CLIENT_ORIGIN, FORWARDED_REQUESTS, LANGUAGE_PROFILES_CAPABILITY, LANGUAGE_PROFILES_OPT_IN,
   LINKED_ANKI_CAPABILITY, LINKED_ANKI_UNSUPPORTED, SHARING_CAPABILITIES, LINKED_IMPORT_CAPABILITY, LINKED_IMPORT_UNSUPPORTED,
+  LINKED_BUTTONS_CAPABILITY,
   browserName, mutatingForwardedRequest, parseLinkAddress, sharingPort,
 } from "./sharing-protocol.js";
 import {
@@ -66,7 +67,7 @@ async function readSharedState() {
 // replies and broadcast; these hooks then return at once.
 // ---------------------------------------------------------------------------
 
-const SHARING_HOST_CAPABILITIES = [...SHARING_CAPABILITIES, API_CAPABILITY, LINKED_IMPORT_CAPABILITY];
+const SHARING_HOST_CAPABILITIES = [...SHARING_CAPABILITIES, API_CAPABILITY, LINKED_IMPORT_CAPABILITY, MCP_CAPABILITY];
 // Whether the records have profiles, as the last read or storage event gave
 // them; the projections below run only while they do.
 let hostProfiles = false;
@@ -122,7 +123,7 @@ async function answerLanguageOptIn(message, connection) {
 }
 
 // A request from a connection that has not opted in names no profile; one
-// that opted in may add a language this host has a pack for, never at first run.
+// that opted in may add a language this host has a pack for.
 function languageRequest(message, connection) {
   const type = message?.type;
   const profileRequest = message?.target === TARGET && PROFILE_REQUEST_TYPES.has(type);
@@ -133,13 +134,9 @@ function languageRequest(message, connection) {
     if (profileRequest) return { response: failureReply(message, new Error(PROFILES_NOT_SHARED)) };
     return { message: withoutProfile(message) };
   }
-  if (profileRequest && type === "hd_profile_add") {
-    if (!hasLanguagePack(message.language)) {
-      return { response: failureReply(message,
-        new Error(`The linked Hachidori does not have ${languageName(message.language)}. Update it and try again.`)) };
-    }
-    const { firstRun, ...ordinary } = message;
-    return { message: ordinary };
+  if (profileRequest && type === "hd_profile_add" && !hasLanguagePack(message.language)) {
+    return { response: failureReply(message,
+      new Error(`The linked Hachidori does not have ${languageName(message.language)}. Update it and try again.`)) };
   }
   return { message };
 }
@@ -315,6 +312,7 @@ function getApiHost() {
     resolveProfile: apiProfile,
     readProfile: readAnkiProfile,
     readSmallerAnkiCards: async () => (await readAnkiOptions()).smallerAnkiCards,
+    readCompactGlossaries: async () => (await readAnkiOptions()).glossaryLayoutMode === "compact-popup-anki",
   });
   return apiHost;
 }
@@ -324,6 +322,13 @@ function getApiHost() {
 let sharingClient;
 let sharingLinked = false; // NOSONAR: a live binding the other worker modules read
 let sharingEpoch = 0;
+
+// Do not create an offscreen document just to suspend it. A new document reads
+// the restored role with hd_engine_config before loading any dictionary code.
+function notifyEngineLink() {
+  void Promise.resolve(chrome.runtime.sendMessage({ target: TARGET, type: "hd_engine_link",
+    relayed: true, linked: sharingLinked })).catch(() => {});
+}
 
 let sharingTransitionTail = Promise.resolve(); // NOSONAR: a live binding the other worker modules read
 const WORKER_FORWARDS = FORWARDED_REQUESTS[WORKER_TARGET];
@@ -342,8 +347,8 @@ function hostLinkedAnkiRequest(request) {
   return { ...request, configKey: request.configKey.slice(linkedAnkiConfigPrefix.length) };
 }
 
-// While linked, this install's own engine keeps reading and committing the
-// state it had before linking, so its generations are never judged against
+// Work admitted before linking finishes against this install's saved state
+// before the engine is suspended, so its generations are never judged against
 // the host's inventory that the mirror now holds under the live keys.
 const sharingLocalStore = {
   async get(keys) {
@@ -432,17 +437,22 @@ function sharingStatus() {
     client: { ...client, display: client.address === null ? null : parseLinkAddress(client.address).display } };
 }
 
+const UNSUPPORTED_BY_CAPABILITY = {
+  [LINKED_IMPORT_CAPABILITY]: LINKED_IMPORT_UNSUPPORTED,
+  [LINKED_BUTTONS_CAPABILITY]: "Update the linked Hachidori before saving these custom buttons.",
+};
+
 function forwardToHost(message, capability = null) {
   return getSharingClient().forward(message, {
     capability,
-    unsupported: capability === LINKED_IMPORT_CAPABILITY ? LINKED_IMPORT_UNSUPPORTED : LINKED_ANKI_UNSUPPORTED,
+    unsupported: UNSUPPORTED_BY_CAPABILITY[capability] ?? LINKED_ANKI_UNSUPPORTED,
     mutation: mutatingForwardedRequest(message),
   }).catch(error => failureReply(message, error));
 }
 
 // A linked browser adds and removes languages on its host, once the host has
-// accepted its opt-in (docs/languages.md 16.1, 17.3 item 5, 17.6); a first-run
-// choice is never forwarded, and an add names a language both have a pack for.
+// accepted its opt-in (docs/languages.md 16.3, 17.3 item 5, 17.6); an add
+// names a language both have a pack for.
 async function forwardProfileRequest(message) {
   const status = getSharingClient().status();
   if (!status.connected) throw new Error(NOT_REACHABLE);
@@ -454,7 +464,7 @@ async function forwardProfileRequest(message) {
       throw new Error(`Update Hachidori in this browser to use ${languageNames(profiles.missingLanguages)} from ${host}.`);
     }
     if (language !== null && profiles === undefined) {
-      throw new Error(`Add ${languageName(language)} on ${host} first; if its Settings have no Language section, update it.`);
+      throw new Error(`Add ${languageName(language)} on ${host} first, in Settings → Advanced → Languages, which Multiple languages in Advanced → Experimental features turns on. If it has no Multiple languages switch, update it there.`);
     }
     throw new Error("Add and remove languages on the linked Hachidori.");
   }
@@ -464,17 +474,43 @@ async function forwardProfileRequest(message) {
     }
     if (languageDescriptor(language) === null) throw new Error(`This Hachidori has no pack for ${language}.`);
   }
-  const { firstRun, ...forwarded } = message;
-  return forwardToHost(forwarded);
+  return forwardToHost(message);
 }
 
 function linkedOptionsCapability(message) {
   if (message?.type !== "hd_options_write") return null;
   const patch = message.options;
-  return patch && typeof patch === "object"
-    && (Object.hasOwn(patch, "anki") || Object.hasOwn(patch, "customButtons"))
-    ? LINKED_ANKI_CAPABILITY
-    : null;
+  if (!patch || typeof patch !== "object") return null;
+  // A host without More custom buttons would drop these buttons, or mine an
+  // Anki button's substitutions with its Template alone.
+  if (Array.isArray(patch.customButtons) && validateOptionsPatch({ customButtons: patch.customButtons })
+    .customButtons.some(extendedCustomButton)) return LINKED_BUTTONS_CAPABILITY;
+  return Object.hasOwn(patch, "anki") || Object.hasOwn(patch, "customButtons") ? LINKED_ANKI_CAPABILITY : null;
+}
+
+const extendedCustomButton = button => globalThis.HDReaderOptions.extendedCustomButton(button);
+
+// A reading browser without More custom buttons saves the buttons it knows:
+// link and plain Anki buttons. Its list replaces those; this host's action and
+// script buttons stay where they were, and a button it saved keeps the icon
+// and marker substitutions it could not see.
+function mergeCustomButtonsFromOlderReader(currentButtons, incoming) {
+  const current = new Map(currentButtons.map(button => [button.id, button]));
+  const kept = incoming.map(button => {
+    const stored = current.get(button.id);
+    if (stored?.type !== button.type) return button;
+    return { ...button, ...(stored.icon ? { icon: stored.icon } : {}),
+      ...(stored.markers && button.type === "anki" && stored.templateId === button.templateId ? { markers: stored.markers } : {}) };
+  });
+  const known = button => button.type === "link" || button.type === "anki";
+  let index = 0;
+  const merged = [];
+  for (const button of currentButtons) {
+    if (!known(button)) merged.push(button);
+    else if (index < kept.length) merged.push(kept[index++]);
+  }
+  merged.push(...kept.slice(index));
+  return merged;
 }
 
 const LINKED_SETTINGS_UPDATE_REQUIRED =
@@ -534,8 +570,7 @@ function mergeLegacyCustomLinks(currentButtons, links) {
 
 function mergeLegacyAnki(current, legacy) {
   const first = {
-    id: current.templates[0].id,
-    name: current.templates[0].name,
+    ...current.templates[0],
     ...Object.fromEntries(ANKI_TEMPLATE_CONFIG_KEYS.map(key => [key, legacy[key]])),
   };
   return {
@@ -549,7 +584,8 @@ function mergeLegacyAnki(current, legacy) {
 async function compatibleLinkedWorkerMessage(message, sender) {
   const capabilities = sender.linkedCapabilities;
   if (message.type !== "hd_options_write" || !Array.isArray(capabilities)
-      || capabilities.includes(LINKED_ANKI_CAPABILITY)) return message;
+      || capabilities.includes(LINKED_BUTTONS_CAPABILITY)) return message;
+  if (capabilities.includes(LINKED_ANKI_CAPABILITY)) return olderReaderButtons(message);
   const patch = message.options;
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) return message;
   const richAnki = patch.anki && typeof patch.anki === "object"
@@ -569,6 +605,18 @@ async function compatibleLinkedWorkerMessage(message, sender) {
     compatible.anki = mergeLegacyAnki(stored.anki, legacy);
   }
   return { ...message, options: compatible };
+}
+
+// A reading browser with Templates and custom buttons but not More custom
+// buttons (linked-anki-v2 without linked-buttons-v1).
+async function olderReaderButtons(message) {
+  const patch = message.options;
+  if (!patch || typeof patch !== "object" || !Array.isArray(patch.customButtons)) return message;
+  const incoming = validateOptionsPatch({ customButtons: patch.customButtons }).customButtons;
+  const stored = (await chrome.storage.local.get(OPTIONS_KEY))[OPTIONS_KEY];
+  const current = globalThis.HDReaderOptions.projectOptions(stored, message.profileId ?? JAPANESE_PROFILE_ID,
+    { masked: false }).customButtons;
+  return { ...message, options: { ...patch, customButtons: mergeCustomButtonsFromOlderReader(current, incoming) } };
 }
 
 function forwardWorkerRequest(message) {
@@ -771,6 +819,7 @@ const SHARING_HANDLERS = {
         // can let the local engine see (or clean up against) the host inventory.
         sharingLinked = true;
         sharingEpoch += 1;
+        notifyEngineLink();
         getSharingClient().link(address);
         await applyMirror(hello.snapshot, true);
       });
@@ -820,6 +869,7 @@ const SHARING_HANDLERS = {
       await chrome.storage.local.set({ [SHARING_KEY]: { ...stored[SHARING_KEY], client: null } });
       sharingLinked = false;
       sharingEpoch += 1;
+      notifyEngineLink();
       getSharingClient().unlink();
       await chrome.storage.local.remove(OVERLAY_MODE ? [SHARING_LOCAL_STATE_KEY, SHARING_OPTIONS_VERSION_KEY] : SHARING_LOCAL_STATE_KEY).catch(error => {
         console.warn("hachidori: could not clean up the restored sharing snapshot:", describeErrorOrJson(error));

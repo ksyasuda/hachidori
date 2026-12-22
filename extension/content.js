@@ -24,6 +24,7 @@
 
   const TARGET = "hoshidicts-offscreen";
   const PAGE_ZOOM_TARGET = "hachidori-page-zoom";
+  const PAGE_USER_SCRIPTS_TARGET = "hachidori-page-user-scripts";
   const WORKER_TARGET = "hoshidicts-worker";
   const READER_TARGET = "hachidori-reader";
   // The worker's word-status change signal for reading tabs (#520).
@@ -32,7 +33,13 @@
   const HOST_TAG = "hachidori-host";
   const POPUP_SHOWN_EVENT = "hachidori-popup-shown";
   const POPUP_HIDDEN_EVENT = "hachidori-popup-hidden";
-  // Asks Custom JavaScript's bridge (custom-javascript-bridge.js) to attach the
+  // More custom buttons (docs/user-scripts.md): a script button's press, which
+  // the reader dispatches on the button, and a user script's request to run a
+  // button action, dispatched inside the popup's closed root. Each `detail`
+  // is a JSON string, as the other events between the worlds.
+  const SCRIPT_BUTTON_EVENT = "hachidori-button";
+  const SCRIPT_ACTION_EVENT = "hachidori-action";
+  // Asks the user scripts' bridge (custom-javascript-bridge.js) to attach the
   // popup's closed root from the user-script world.
   const POPUP_ROOT_EVENT = "hachidori-popup-root";
   const EXTENSION_PROTOCOL = (() => {
@@ -56,6 +63,7 @@
     popupRenderer,
     projectContentOptions,
     LANGUAGE_SELECTION_KEY,
+    PROFILE_READER_KEYS,
   } = globalThis.HDReaderOptions;
   const { normaliseLookupTerm, lookupStatsKey } = globalThis.HDLookupStats;
   const { normaliseDictionaryTab: normalizedDictionaryTab } = globalThis.HDPopup;
@@ -115,7 +123,7 @@
   ) {
     return;
   }
-  // The search page's own document, where search.js runs Custom JavaScript (#644).
+  // The search page's own document, where search.js runs user scripts (#644).
   const SEARCH_FRAME = location.protocol === EXTENSION_PROTOCOL
     && location.href === chrome.runtime.getURL("search-frame.html");
 
@@ -205,6 +213,38 @@
   // The startup and search pages read in the active profile (8.1 rule 4).
   const READER_PAGE = location.protocol === EXTENSION_PROTOCOL;
 
+  // The language layer (docs/languages.md 5): the registry's copy for content
+  // scripts and the display transforms, which a Japanese-only frame never
+  // parses. While the records have profiles the worker registers both beside
+  // these scripts (language-scripts.js); a frame without them (open before
+  // the records gained profiles, or a reader page) imports them the first time
+  // its records have profiles. Until they have loaded the reader adopts
+  // nothing: the storage delivery that brought the profiles and every later
+  // one wait, in order, so profiles are always read with their descriptors.
+  const LANGUAGE_LAYER = ["vendor/languages/registry-reader.js", "language-text.js"];
+  let languageLayer = null;
+  let languageLayerLoaded = false;
+
+  async function loadLanguageLayer() {
+    try {
+      await Promise.all(LANGUAGE_LAYER.map(file => import(chrome.runtime.getURL(file))));
+    } catch (error) {
+      console.warn("hachidori: the language layer did not load", error);
+    }
+    languageLayerLoaded = true;
+  }
+
+  // Runs `adopt` now, or after the language layer while it loads or when
+  // `storedOptions` is the first record with profiles in a frame without it.
+  function afterLanguageLayer(storedOptions, adopt) {
+    if (languageLayer === null && globalThis.HDReaderOptions.hasProfiles(storedOptions)
+        && (globalThis.HDLanguages === undefined || globalThis.HDLanguageText === undefined)) {
+      languageLayer = loadLanguageLayer();
+    }
+    if (languageLayer === null || languageLayerLoaded) adopt();
+    else void languageLayer.then(adopt);
+  }
+
   // Today's Japanese rules: the gate, a scan from the cursor, sentence.js's
   // tables and word-highlights.js's chunk breaks (8.2-8.4).
   const JAPANESE_TEXT_RULES = Object.freeze({
@@ -279,6 +319,9 @@
       return [profile.id, {
         id: profile.id,
         language: profile.language,
+        name: profile.name ?? null,
+        // Whether lookups may use it (docs/profiles.md 4).
+        usable: layer.profileUsable(storedOptionsRecord, profile),
         options: applyHostCapabilities(layer.projectOptions(storedOptionsRecord, profile.id)),
         dictionaries: state.dictionaries,
         groups: state.groups,
@@ -322,29 +365,123 @@
 
   // The profile whose language a `lang` names by primary subtag (`ja-JP` →
   // ja, `zh-Hant` → zh), or null.
+  // The active profile when it reads that language, else the first that does.
   function profileForLang(tag) {
     const wanted = primarySubtag(tag);
     if (wanted === "" || readingProfiles === null) return null;
-    for (const profile of readingProfiles.values()) {
+    const reads = profile => {
       const bcp47 = globalThis.HDLanguages?.get?.(profile.language)?.bcp47;
-      if (profile.language === wanted || primarySubtag(bcp47) === wanted) return profile;
+      return profile.language === wanted || primarySubtag(bcp47) === wanted;
+    };
+    const active = activeReadingProfile();
+    if (active && reads(active)) return active;
+    for (const profile of readingProfiles.values()) {
+      if (reads(profile)) return profile;
     }
     return null;
   }
 
-  function autoSwitching() {
+  // Whether the page's lookups may leave the active profile (8.1): never on
+  // the search and startup pages, or while Multiple languages and Profiles
+  // are both off (docs/profiles.md 4).
+  function profilesSwitchable() {
+    const layer = globalThis.HDReaderOptions;
     return readingProfiles !== null && !READER_PAGE
+      && (layer.languagesEnabled(storedOptionsRecord) || layer.profilesEnabled(storedOptionsRecord));
+  }
+
+  function autoSwitching() {
+    return profilesSwitchable() && globalThis.HDReaderOptions.languagesEnabled(storedOptionsRecord)
       && globalThis.HDReaderOptions.normaliseLanguageSelection(languageSelection).autoSwitch;
   }
 
-  // The profile in effect for a lookup at `element` (8.1): the active profile,
-  // or with automatic switching the one the nearest `lang` names.
-  function profileForElement(element) {
+  function profileRulesApply() {
+    return profilesSwitchable() && globalThis.HDReaderOptions.normaliseLanguageSelection(languageSelection).rules !== undefined;
+  }
+
+  // The last key or pointer event, whose modifier flags say which keys are
+  // held now; read only when a language rule is checked.
+  let modifierEvent = null;
+
+  function heldModifiers() {
+    return modifierEvent === null ? []
+      : [...MODIFIER_PROPERTIES].filter(([, property]) => modifierEvent[property] === true).map(([key]) => key);
+  }
+
+  // The profile the first matching rule names for a lookup that starts at
+  // `popupLevel` (8.1 rule 0), or null. Word marks pass no modifiers: no key
+  // is held for them.
+  function ruleProfile(popupLevel, modifiers = null) {
+    if (!profileRulesApply()) return null;
+    const usable = [...readingProfiles.values()].filter(profile => profile.usable).map(profile => profile.id);
+    const id = globalThis.HDReaderOptions.matchProfileRule(languageSelection, usable,
+      { hostname: location.hostname, href: location.href, modifiers: modifiers ?? heldModifiers(), popupLevel });
+    return readingProfiles.get(id) ?? null;
+  }
+
+  // The reader's profile (docs/profiles.md 7.2): the one whose activation and
+  // popup settings the reader uses, which is the profile the first rule
+  // matching this frame's address and the held modifier keys names, else the
+  // active profile (null). `options` are the active profile's, read as the
+  // reader's profile says.
+  let readerProfileId = null;
+  // The held keys, one bit each, and the address the reader's profile was last chosen for.
+  let readerProfileKeys = 0;
+  let readerProfileAddress = "";
+
+  function readerProfile() {
+    return readingProfiles?.get(readerProfileId) ?? activeReadingProfile();
+  }
+
+  function readerOptions() {
+    const active = activeReadingProfile();
+    const reader = readerProfile();
+    if (reader === active) return active?.options ?? null;
+    return { ...active.options, ...Object.fromEntries(PROFILE_READER_KEYS.map(key => [key, reader.options[key]])) };
+  }
+
+  // A shown popup, or a lookup on its way to one.
+  function rootPopupEngaged() {
+    return Boolean(rootLevel.popup && !rootLevel.popup.hidden)
+      || pendingCandidateLookup !== null || activeSelectionCandidate !== null || scanDwell !== null;
+  }
+
+  // Chooses the reader's profile again when the held keys or the address
+  // changed, or the records did (`force`); true when it is another profile.
+  // Releasing every key leaves a popup the profile it was opened under, so a
+  // popup that stays open keeps its size and its own rule for closing.
+  function chooseReaderProfile(force = false) {
+    // Every pointer move asks: nothing to do without profiles, and two
+    // comparisons while the keys and the address stay as they were.
+    if (readingProfiles === null && readerProfileId === null) return false;
+    let keys = 0;
+    let bit = 1;
+    for (const property of MODIFIER_PROPERTIES.values()) {
+      if (modifierEvent?.[property] === true) keys |= bit;
+      bit <<= 1;
+    }
+    const address = location.href;
+    if (!force && ((keys === readerProfileKeys && address === readerProfileAddress) || (keys === 0 && rootPopupEngaged()))) {
+      return false;
+    }
+    readerProfileKeys = keys;
+    readerProfileAddress = address;
+    const id = ruleProfile(0)?.id ?? null;
+    if (id === readerProfileId) return false;
+    readerProfileId = id;
+    return true;
+  }
+
+  // The profile in effect for a lookup at `element` (8.1): a rule's, else with
+  // automatic switching the one the nearest `lang` names, else the active one.
+  function profileForElement(element, modifiers = null) {
     if (readingProfiles === null) return null;
+    const ruled = ruleProfile(0, modifiers);
+    if (ruled) return ruled;
     const active = activeReadingProfile();
     if (!autoSwitching()) return active;
     const labelled = element?.closest?.("[lang]") ?? element?.ownerDocument?.documentElement;
-    return profileForLang(labelled?.getAttribute?.("lang")) ?? active;
+    return profileForLang(captionLanguage(element) ?? labelled?.getAttribute?.("lang")) ?? active;
   }
 
   // The root view's profile in effect, else the active profile: the popups'
@@ -419,14 +556,17 @@
     if (!label) {
       label = document.createElement("span");
       label.className = "gsm-hoshidicts-profile-label";
-      label.lang = "en";
       // The popup's own text colour at 11px, legible in every palette (WCAG AA).
       label.style.cssText = "display:block;order:-1;margin:2px 8px 0;text-align:end;pointer-events:none;"
         + "font-size:11px;line-height:1.4;color:var(--hoshidicts-text,currentColor);";
       level.profileLabel = label;
     }
-    const name = globalThis.HDLanguages?.get?.(profile.language)?.name ?? profile.language;
+    // A named profile by its name, in whatever language the reader wrote it
+    // (docs/profiles.md 2); otherwise its language's English name.
+    const name = profile.name ?? globalThis.HDLanguages?.get?.(profile.language)?.name ?? profile.language;
     if (label.textContent !== name) label.textContent = name;
+    if (profile.name === null) label.lang = "en";
+    else label.removeAttribute("lang");
     if (level.popup.firstChild !== label) level.popup.prepend(label);
   }
 
@@ -444,11 +584,13 @@
     void themeHost.sync();
   }
 
-  // A lookup inside a popup uses its parent's profile, or with automatic
-  // switching the one the nearest `lang` inside the popup's content names
-  // (8.1 rule 3). The popup's own `lang="en"` is its interface, not content.
+  // A lookup inside a popup uses a rule's profile, else its parent's, or with
+  // automatic switching the one the nearest `lang` inside the popup's content
+  // names (8.1 rule 3). The popup's own `lang="en"` is its interface, not content.
   function profileForDefinition(element, level) {
     if (readingProfiles === null) return null;
+    const ruled = ruleProfile((level?.depth ?? 0) + 1);
+    if (ruled) return ruled;
     const parent = requestProfile(level?.currentViewRequest);
     if (!autoSwitching()) return parent;
     const labelled = element?.closest?.("[lang]");
@@ -490,6 +632,9 @@
   // and stays until a lookup replaces it; see dismissPopups().
   let dock = null;
   let dockObserver = null;
+  // Hears where the shown child popups are, for the search page, whose
+  // switches lie over its frame where no popup can cover them (#808).
+  let childPopupsListener = null;
 
   let styleGeneration = -1;
   let styleRequest = null;
@@ -525,6 +670,10 @@
   let activeSelectionCandidate = null;
   // A drag the reader selects itself, glyph by glyph, in an overlay host.
   let dragSelection = null;
+  // Touch (#782): whether the latest pointer is a finger, and the finger's
+  // press that may still end as a tap.
+  let touchInput = false;
+  let touchTap = null;
   let overlayMode = false;
   let hostCapabilities = { linkButtons: true, externalLinkHost: false };
   let hostAttentionPublished = false;
@@ -585,6 +734,11 @@
       hostCapabilities = { ...hostCapabilities, ...advertised };
       if (!Object.hasOwn(advertised, "linkButtons") && Object.hasOwn(advertised, "customLinks")) {
         hostCapabilities.linkButtons = advertised.customLinks;
+      }
+      // Without a user-script world, the worker runs this page's user scripts in it.
+      if (hostCapabilities.pageWorldUserScripts) {
+        sendRequest("hd_user_scripts_run", {}, PAGE_USER_SCRIPTS_TARGET)
+          .catch(error => console.warn("hachidori: could not run user scripts on this page:", error));
       }
       const next = applyHostCapabilities(options);
       const customButtonsChanged = JSON.stringify(next.customButtons) !== JSON.stringify(options.customButtons);
@@ -693,14 +847,14 @@
   }
 
   // A candidate's profile and the language rules it was read with; a Netflix
-  // cue's lines are joined with the language's joiner (8.5).
+  // or YouTube cue's lines are joined with the language's joiner (8.5).
   function profileCandidateFields(profile) {
     return profile ? { profile, sentenceRules: profile.text.sentenceRules, lineJoiner: profile.text.lineJoiner } : {};
   }
 
-  // Google Docs paints text to <canvas>. While Settings → Advanced →
-  // Experimental features → Google Docs is on, background.js has Docs draw its
-  // SVG annotation layer as well (google-docs-flag.js): one <rect aria-label>
+  // Google Docs paints text to <canvas>. While Settings → Reading → Scanning →
+  // Look up words in Google Docs is on, background.js has Docs draw its SVG
+  // annotation layer as well (google-docs-flag.js): one <rect aria-label>
   // per run of text, with the run's position, transform and font, but still no
   // text node. The reader lays an invisible SVG <text> imposter over the hovered
   // rect and scans that, as Yomitan's google-docs-util does.
@@ -712,54 +866,84 @@
   let docsImposter = null;
 
   function docsEnabled() {
-    return GOOGLE_DOCS_HOST && options.experimental.googleDocs === true;
+    return GOOGLE_DOCS_HOST && options.googleDocs === true;
   }
 
-  // Experimental Features → Netflix mining: background.js registers
-  // netflix-content.js on Netflix while the flag is on; the switch also gates
-  // a page that loaded it before the switch went off.
+  // Advanced → Experimental features → Netflix mining and Anki → Video mining →
+  // YouTube mining: background.js registers each site's reader
+  // (netflix-content.js, youtube-content.js) on the site while its switch
+  // (`enabled`) is on; the switch also gates a page that loaded it before the
+  // switch went off. `api` is the site's reader, `recorder` the Anki
+  // controller's option that records its lines (anki-content.js), `lines` its
+  // subtitle boxes (as its reader's description names them), and on Netflix
+  // the subtitle tracks are the reading language's (8.5).
+  const VIDEO_SITES = {
+    "www.netflix.com": { enabled: options => options.experimental.netflixMining === true,
+      api: () => globalThis.HDNetflix, target: "hachidori-netflix",
+      load: "hd_netflix_load", recorder: "recordNetflixLine", subtitleLanguage: true,
+      lines: ".player-timedtext .player-timedtext-text-container", controlBar: null },
+    "www.youtube.com": { enabled: options => options.youtubeMining === true,
+      api: () => globalThis.HDYouTube, target: "hachidori-youtube",
+      load: "hd_youtube_load", recorder: "recordYouTubeLine", subtitleLanguage: false,
+      lines: "#movie_player .ytp-caption-window-container .caption-window",
+      controlBar: "#movie_player .ytp-chrome-bottom" },
+    // Advanced → Experimental features → Crunchyroll mining, for the subtitles a
+    // user script shows and posts (crunchyroll-content.js).
+    "www.crunchyroll.com": { enabled: options => options.experimental.crunchyrollMining === true,
+      api: () => globalThis.HDCrunchyroll, target: "hachidori-crunchyroll",
+      load: "hd_crunchyroll_load", recorder: "recordCrunchyrollLine", subtitleLanguage: false,
+      lines: "[data-hachidori-subtitles] [data-hachidori-subtitle-line]", controlBar: null },
+  };
+  const VIDEO_SITE = Object.hasOwn(VIDEO_SITES, location.hostname) ? VIDEO_SITES[location.hostname] : null;
   const NETFLIX_HOST = location.hostname === "www.netflix.com";
-  function netflixMiningEnabled() {
-    return NETFLIX_HOST && options.experimental.netflixMining === true
-      && typeof globalThis.HDNetflix?.miningFields === "function";
+  function videoMiningEnabled() {
+    return VIDEO_SITE !== null && VIDEO_SITE.enabled(options)
+      && typeof VIDEO_SITE.api()?.miningFields === "function";
   }
 
-  // netflix-content.js cannot read the switch, so the reader tells it whether
-  // to pause Netflix while a subtitle is hovered and to keep what the viewer
+  // The site's reader cannot read the switch, so this reader tells it whether
+  // to pause the video while a subtitle is hovered and to keep what the viewer
   // hears for sentence audio, and turns both off when it stops.
   // The subtitle language last set for a profile, or null while Japanese's
   // (today's) applies.
-  let netflixSubtitleLanguage = null;
+  let videoSubtitleLanguage = null;
 
-  function syncNetflix() {
-    if (typeof globalThis.HDNetflix?.setHoverPause !== "function") {
-      loadNetflix();
+  function syncVideoSite() {
+    const site = VIDEO_SITE?.api();
+    if (typeof site?.setHoverPause !== "function") {
+      loadVideoSite();
       return;
     }
-    const enabled = !disposed && netflixMiningEnabled();
-    globalThis.HDNetflix.setHoverPause(enabled);
-    globalThis.HDNetflix.setLineAudio(enabled);
-    globalThis.HDNetflix.setSubtitleDragging(enabled);
-    // The subtitle tracks are the active language's, by its primary subtag
-    // (8.5); Japanese's again once the records have no profiles.
+    const enabled = !disposed && videoMiningEnabled();
+    site.setHoverPause(enabled);
+    site.setLineAudio(enabled);
+    site.setSubtitleDragging(enabled);
+    // Netflix's subtitle tracks are the active language's, by its primary
+    // subtag (8.5); Japanese's again once the records have no profiles.
     const active = activeReadingProfile();
-    if (enabled && (active !== null || netflixSubtitleLanguage !== null)) {
+    if (VIDEO_SITE.subtitleLanguage && enabled && (active !== null || videoSubtitleLanguage !== null)) {
       const tag = active === null ? "ja" : globalThis.HDLanguages?.get?.(active.language)?.bcp47 ?? active.language;
-      netflixSubtitleLanguage = active === null ? null : primarySubtag(tag);
-      globalThis.HDNetflix.setSubtitleLanguage?.(primarySubtag(tag));
+      videoSubtitleLanguage = active === null ? null : primarySubtag(tag);
+      site.setSubtitleLanguage?.(primarySubtag(tag));
     }
   }
 
-  // background.js registers netflix-content.js for Netflix pages that load
-  // after the switch goes on. A page that was already open has this reader
-  // without it, so the reader asks the worker once to add the Netflix scripts
-  // to its document, then follows the switch.
-  let netflixLoad = null;
-  function loadNetflix() {
-    if (netflixLoad !== null || disposed || !NETFLIX_HOST || window !== window.top
-        || options.experimental.netflixMining !== true) return;
-    netflixLoad = sendRequest("hd_netflix_load", {}, "hachidori-netflix")
-      .then(syncNetflix, () => { netflixLoad = null; });
+  // background.js registers the site's scripts for pages that load after the
+  // switch goes on. A page that was already open has this reader without
+  // them, so the reader asks the worker once to add them to its document, then
+  // follows the switch.
+  let videoSiteLoad = null;
+  function loadVideoSite() {
+    if (videoSiteLoad !== null || disposed || VIDEO_SITE === null || window !== window.top
+        || !VIDEO_SITE.enabled(options)) return;
+    videoSiteLoad = sendRequest(VIDEO_SITE.load, {}, VIDEO_SITE.target)
+      .then(syncVideoSite, () => { videoSiteLoad = null; });
+  }
+
+  // The language of the YouTube caption track a lookup is in, which YouTube's
+  // markup does not always carry (8.5); null elsewhere.
+  function captionLanguage(element) {
+    return videoMiningEnabled() ? VIDEO_SITE.api().captionLanguage?.(element) ?? null : null;
   }
 
   // Reading → Word highlighting (#520, experimental): word-highlights.js marks
@@ -814,7 +998,7 @@
   // The profile a lookup in a block of text would use (8.5), for its marks: none
   // when that profile does not mark words.
   function highlightProfileOf(element) {
-    const profile = profileForElement(element);
+    const profile = profileForElement(element, []);
     if (!profile || !profile.options.wordHighlightEnabled) return null;
     return { key: profile.id, language: profile.language, fields: profileFields(profile), options: profile.options,
       isText: profile.text.isText, breaks: profile.text.highlightBreaks ?? undefined };
@@ -823,7 +1007,7 @@
   // Blocks with text in a language the frame's lookups may use.
   function highlightText(text) {
     if (readingProfiles === null) return JAPANESE_CHARACTER_PATTERN.test(text);
-    const candidates = autoSwitching() ? readingProfiles.values() : [activeReadingProfile()];
+    const candidates = autoSwitching() || profileRulesApply() ? readingProfiles.values() : [activeReadingProfile()];
     for (const profile of candidates) if (profile?.text.isText(text)) return true;
     return false;
   }
@@ -989,12 +1173,25 @@
     return imposterCandidate(text, node, imposterOffsetAt(node, clientX, clientY), false, rect);
   }
 
-  // Netflix lays parts of its player over the subtitles, where the hit test
+  // Netflix lays parts of its player over the subtitles (#662), and YouTube its
+  // auto-hidden control bar and its miniplayer's scrim, where the hit test
   // finds them instead of the line. Where it finds no glyph under the pointer,
   // the reader looks for one in the lines' own text, as netflix-content.js
-  // finds a hovered line for hover pause.
-  function netflixLineGlyphAt(clientX, clientY) {
-    for (const box of document.querySelectorAll(".player-timedtext .player-timedtext-text-container")) {
+  // finds a hovered line for hover pause: on Netflix always, on YouTube while
+  // YouTube mining is on.
+  function videoLineGlyphAt(clientX, clientY) {
+    if (!NETFLIX_HOST && !videoMiningEnabled()) return null;
+    const contents = document.createRange();
+    for (const box of document.querySelectorAll(VIDEO_SITE.lines)) {
+      // On YouTube the reader skips a caption window whose text has no client
+      // rect near the pointer, since none of its glyphs can contain it. A
+      // window whose own box holds the pointer is walked at once; its box is
+      // not enough to skip one, since YouTube lets text overflow it. Netflix's
+      // lines are walked as before.
+      if (!NETFLIX_HOST && !nearRect(box.getBoundingClientRect(), clientX, clientY)) {
+        contents.selectNodeContents(box);
+        if (![...contents.getClientRects()].some(rect => nearRect(rect, clientX, clientY))) continue;
+      }
       const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         const offset = imposterOffsetAt(node, clientX, clientY);
@@ -1175,21 +1372,12 @@
     const glyph = document.createRange();
     glyph.setStart(node, offset);
     glyph.setEnd(node, offset + (text.codePointAt(offset) > 0xffff ? 2 : 1));
-    return [...glyph.getClientRects()].some((rect) => clientX >= rect.left - 2 && clientX <= rect.right + 2
-      && clientY >= rect.top - 2 && clientY <= rect.bottom + 2);
+    return [...glyph.getClientRects()].some(rect => nearRect(rect, clientX, clientY));
   }
 
-  /**
-   * The offset of the glyph under (clientX, clientY) in the caret range's text
-   * node, or -1 when the point is beside it.
-   */
-  function pointedGlyphOffset(caretRange, clientX, clientY) {
-    const node = caretRange.startContainer;
-    const text = node.nodeValue || "";
-    let offset = caretRange.startOffset;
-    // Caret alignment can step back onto the low surrogate of a wide glyph.
-    if (offset > 0 && (text.charCodeAt(offset) & 0xfc00) === 0xdc00) offset -= 1;
-    return glyphContainsPoint(node, offset, clientX, clientY) ? offset : -1;
+  /** Whether the point is within two CSS pixels of `rect`, the slack a glyph allows the pointer. */
+  function nearRect(rect, clientX, clientY) {
+    return clientX >= rect.left - 2 && clientX <= rect.right + 2 && clientY >= rect.top - 2 && clientY <= rect.bottom + 2;
   }
 
   /**
@@ -1204,18 +1392,58 @@
     const hit = document.elementFromPoint(clientX, clientY);
     const field = scannableField(hit);
     if (field) return resolveFieldCandidate(field, clientX, clientY);
-    // The page's own glyph comes first, a Netflix menu over a line included.
-    const glyph = caretGlyphAt(hit, clientX, clientY) ?? (NETFLIX_HOST ? netflixLineGlyphAt(clientX, clientY) : null);
+    // The page's own glyph comes first, a Netflix menu over a line included,
+    // but not text in YouTube's control bar: its time display and chapter
+    // title take the hit test over a caption while the bar is auto-hidden, and
+    // still as a move onto the caption brings the bar back, so a caption glyph
+    // under the pointer outranks them. YouTube shows no caption over the bar
+    // otherwise.
+    const own = caretGlyphAt(hit, clientX, clientY);
+    const glyph = VIDEO_SITE !== null && (own === null || inControlBar(own.node))
+      ? videoLineGlyphAt(clientX, clientY) ?? own : own;
     return glyph ? resolveCandidateAt(glyph.node, glyph.offset) : null;
   }
 
-  /** The caret's glyph in `hit`, the element under the pointer, when the glyph contains the pointer. */
+  /** Whether `node` is in the video site's control bar, whose text a line under the pointer outranks. */
+  function inControlBar(node) {
+    return VIDEO_SITE.controlBar !== null && Boolean(node.parentElement?.closest(VIDEO_SITE.controlBar));
+  }
+
+  /**
+   * The glyph in `hit`, the element under the pointer, that contains the
+   * pointer: the caret's, or on a right-to-left line the one bidiGlyphAt finds.
+   */
   function caretGlyphAt(hit, clientX, clientY) {
     const caretRange = caretRangeAt(clientX, clientY);
     const node = caretRange?.startContainer;
-    if (node?.nodeType !== Node.TEXT_NODE || !hit?.contains(node)) return null;
-    const offset = pointedGlyphOffset(caretRange, clientX, clientY);
-    return offset < 0 ? null : { node, offset };
+    if (node?.nodeType === Node.TEXT_NODE && hit?.contains(node)) {
+      const text = node.nodeValue || "";
+      let offset = caretRange.startOffset;
+      // Caret alignment can step back onto the low surrogate of a wide glyph.
+      if (offset > 0 && (text.charCodeAt(offset) & 0xfc00) === 0xdc00) offset -= 1;
+      if (glyphContainsPoint(node, offset, clientX, clientY)) return { node, offset };
+    }
+    return bidiGlyphAt(hit, clientX, clientY);
+  }
+
+  /**
+   * On a right-to-left line, Chrome's caret hit test answers the outer half of
+   * the glyph at either end of a left-to-right run, such as Japanese, with the
+   * run's other end, in the same text node or another (Firefox answers with the
+   * glyph's own). The glyph is then found in `hit`'s own text nodes by
+   * bisection, as an imposter's is. A left-to-right block skips the search.
+   */
+  function bidiGlyphAt(hit, clientX, clientY) {
+    if (!hit || window.getComputedStyle(blockOf(hit)).direction !== "rtl") return null;
+    const contents = document.createRange();
+    for (const node of hit.childNodes) {
+      if (node.nodeType !== Node.TEXT_NODE) continue;
+      contents.selectNodeContents(node);
+      if (![...contents.getClientRects()].some(rect => nearRect(rect, clientX, clientY))) continue;
+      const offset = imposterOffsetAt(node, clientX, clientY);
+      if (glyphContainsPoint(node, offset, clientX, clientY)) return { node, offset };
+    }
+    return null;
   }
 
   // `japaneseOnly` defaults to the text gate of the profile in effect, which is
@@ -1301,8 +1529,11 @@
     if (startNode.nodeType !== Node.TEXT_NODE) {
       return null;
     }
-    const startOffset = pointedGlyphOffset(caretRange, clientX, clientY);
-    if (startOffset < 0) {
+    // As on the page, only the glyph under the pointer: past a line's end or
+    // between lines the caret still lands on the text beside it.
+    let caretOffset = caretRange.startOffset;
+    if (caretOffset > 0 && ((startNode.nodeValue || "").charCodeAt(caretOffset) & 0xfc00) === 0xdc00) caretOffset -= 1;
+    if (!glyphContainsPoint(startNode, caretOffset, clientX, clientY)) {
       return null;
     }
     const lookupText = startNode.parentElement?.closest(DEFINITION_TEXT_SELECTOR);
@@ -1336,8 +1567,8 @@
     }
     const profile = profileForDefinition(startNode.parentElement, level);
     const rules = profile?.text ?? JAPANESE_TEXT_RULES;
-    const start = rules.words === null ? { node: startNode, offset: startOffset }
-      : wordStart(startNode, startOffset, lookupText, rules.words, styleCache);
+    const start = rules.words === null ? { node: startNode, offset: caretOffset }
+      : wordStart(startNode, caretOffset, lookupText, rules.words, styleCache);
     let entries = collectScanEntries(
       start.node,
       start.offset,
@@ -1468,10 +1699,15 @@
     clearCursorExitTimer();
     scanTimer = null;
     hideTimer = null;
+    document.removeEventListener("pointerdown", onPointerDown, true);
+    document.removeEventListener("pointermove", onPointerMove, true);
+    document.removeEventListener("pointerup", onPointerUp, true);
+    document.removeEventListener("pointercancel", onPointerCancel, true);
     document.removeEventListener("mousemove", onMouseMove, true);
     document.removeEventListener("mousedown", onMouseDown, true);
     document.removeEventListener("mouseup", onMouseUp, true);
     document.removeEventListener("auxclick", onAuxClick, true);
+    document.removeEventListener("contextmenu", onAuxClick, true);
     document.removeEventListener("selectionchange", onSelectionChange);
     document.removeEventListener("fullscreenchange", onFullscreenChange);
     document.removeEventListener("focusin", onPageFocusIn, true);
@@ -1501,7 +1737,7 @@
     appearance?.destroy();
     customStyle?.destroy();
     releaseDocsProbe();
-    syncNetflix();
+    syncVideoSite();
     releaseFieldImposter();
     host?.remove();
     host = null;
@@ -2038,6 +2274,12 @@
     level.popup.style.height = `${position.height}px`;
     // A new size, scale or toolbar edge can move the chooser's button.
     audio?.positionMenu(level);
+    if (level !== rootLevel) reportChildPopups();
+  }
+
+  function reportChildPopups() {
+    childPopupsListener?.(levels.slice(1).filter(level => !level.popup.hidden)
+      .map(level => level.popup.getBoundingClientRect()));
   }
 
   // The search page's root fills its results area, header on top like a
@@ -2235,17 +2477,18 @@
   }
 
   // Dark Reader traverses open roots and rewrites their styles, so the popup's
-  // root is always closed. While Custom JavaScript is saved, its bridge
-  // attaches that root from the user-script world and returns it through
-  // host.shadowRoot to the saved scripts alone; it sees the request only once
-  // the host is in the page. Where user scripts do not run (Chrome's switch is
-  // off, a frame, an extension page) the reader attaches the root itself. The
-  // search page's frame runs the saved script in the reader's own world
-  // instead (#644), and nothing but the extension reaches its pages, so there
-  // the root is open.
+  // root is always closed. While a switched-on user script has JavaScript, the
+  // bridge attaches that root from the user-script world and returns it
+  // through host.shadowRoot to the user scripts alone; it sees the request
+  // only once the host is in the page. Where user scripts do not run (Chrome's
+  // switch is off, a frame, an extension page) the reader attaches the root
+  // itself. The search page's frame runs the user scripts in the reader's own
+  // world instead (#644), and nothing but the extension reaches its pages, so
+  // there the root is open. So it is in an overlay host, which runs them in
+  // the page's own world and has no chrome.dom to take a root back from it.
   function attachPopupRoot() {
-    if (options.customPopupJavascript) {
-      if (SEARCH_FRAME) return host.attachShadow({ mode: "open" });
+    if (globalThis.HDReaderOptions.javaScriptUserScripts(options.userScripts).length > 0) {
+      if (SEARCH_FRAME || hostCapabilities.pageWorldUserScripts) return host.attachShadow({ mode: "open" });
       host.dispatchEvent(new CustomEvent(POPUP_ROOT_EVENT));
       const root = globalThis.chrome.dom?.openOrClosedShadowRoot(host) ?? host.openOrClosedShadowRoot;
       if (root) return root;
@@ -2259,9 +2502,12 @@
     // Inline !important is the only declaration a page cannot override, and the
     // host must stay a zero-sized, non-interactive fixed anchor whatever the
     // page's CSS says. `all: initial` also stops inherited page typography from
-    // reaching the shadow tree.
+    // reaching the shadow tree, but not the page's direction, which `all`
+    // leaves out: the popup's English interface reads left to right on a
+    // right-to-left page too (docs/languages.md 10.1).
     host.style.cssText = [
       "all: initial !important",
+      "direction: ltr !important",
       "position: fixed !important",
       "top: 0 !important",
       "left: 0 !important",
@@ -2273,10 +2519,11 @@
     applyPageZoom();
     mountHost();
     shadow = attachPopupRoot();
+    shadow.addEventListener(SCRIPT_ACTION_EVENT, onScriptAction);
     appearance = globalThis.HDPopup.createPopupAppearance(host);
     appearance.update(options);
     customStyle = globalThis.HDPopup.createCustomPopupStyle(shadow);
-    customStyle.update(options.customPopupCss);
+    customStyle.update(globalThis.HDReaderOptions.userPopupStyles(options));
     themeHost.attach(shadow);
 
     highlighter = globalThis.HDPopup.createSourceHighlighter(
@@ -2300,10 +2547,18 @@
         const { emptyDeck: _emptyDeck, ...today } = reply;
         return today;
       },
-      onChange: owner => positionPopup(owner),
+      onChange: owner => {
+        syncCustomActions(owner);
+        positionPopup(owner);
+      },
       conceal: concealReader,
-      recordNetflixLine: (cue, templateId, options) => globalThis.HDNetflix.record(cue, {
-        send: (type, fields) => sendRequest(type, fields, "hachidori-netflix"), templateId, ...options }),
+      // The site's reader records a line through its page, and frames the
+      // screenshot of a note from its subtitles (netflix-content.js).
+      ...(VIDEO_SITE === null ? {} : { [VIDEO_SITE.recorder]: (cue, templateId, media) => VIDEO_SITE.api().record(cue, {
+        send: (type, fields) => sendRequest(type, fields, VIDEO_SITE.target), templateId, ...media,
+        encoding: { videoAudioFormat: options.videoAudioFormat, videoAudioBitrate: options.videoAudioBitrate,
+          videoImageFormat: options.videoImageFormat, videoImageQuality: options.videoImageQuality } }),
+      videoScreenshot: capture => VIDEO_SITE.api()?.screenshot?.(capture) ?? capture(null) }),
       // A Template that names no deck opens Settings → Anki on the profile in
       // effect (docs/languages.md 6.3); an overlay's host opens Settings itself.
       openSettings: overlayMode ? null : () => {
@@ -2316,6 +2571,8 @@
       bind: (items, context) => set.of(levelProfile(context.owner)).bind(items, context),
       retire: owner => set.each(controller => controller.retire(owner)),
       refresh: owner => set.each(controller => controller.refresh(owner)),
+      canViewNotes: (owner, item) => set.of(levelProfile(owner)).canViewNotes(owner, item),
+      viewNotes: (owner, item) => set.of(levelProfile(owner)).viewNotes(owner, item),
       update: (next, ready) => set.update(next, ready),
     };
   }
@@ -2395,7 +2652,7 @@
       if (child) positionPopup(child);
     }, { capture: true, passive: true });
     popup.addEventListener("wheel", (event) => onPopupWheelKeybind(event, level), { capture: true, passive: false });
-    popup.addEventListener("wheel", onPopupWheel, { passive: false });
+    popup.addEventListener("wheel", (event) => onPopupWheel(event, level), { passive: false });
     popup.addEventListener("mouseenter", () => onPopupEnter(level));
     popup.addEventListener("mouseleave", (event) => onPopupLeave(event, level));
     // Yomitan dismisses a nested popup when its parent is pressed. A primary
@@ -2415,15 +2672,15 @@
       cancelScanDwell();
       dismissLevels(depth, false);
     });
-    // Reading → Activation → Child popups → Click, and on the search page
-    // Reading → Search page → Look up words with a click (#656): a primary
-    // click on a word in the definitions opens its child once the press above
-    // has retired the previous one. A press that travels or leaves a selection
+    // Reading → Activation → Child popups → Click, on the search page
+    // Reading → Search page → Look up words with a click (#656), and a tap
+    // (#782): a primary click on a word in the definitions opens its child
+    // once the press above has retired the previous one. A press that travels or leaves a selection
     // is a copy, and links, images, buttons and disclosures keep their own click.
     popup.addEventListener("click", (event) => {
       const start = press;
       press = null;
-      if (!definitionClickLookup() || !start || event.defaultPrevented || hasProtectedNote()
+      if (!(definitionClickLookup() || touchInput) || !start || event.defaultPrevented || hasProtectedNote()
           || Math.hypot(event.clientX - start.x, event.clientY - start.y) >= GLYPH_DRAG_START_PX
           || event.target.closest("a, button, summary")) return;
       const selection = shadow.getSelection?.() ?? window.getSelection();
@@ -2478,6 +2735,11 @@
             || !requestCanRender(level.lookupToken, level.activeCandidate, level)) return;
         openExternalLink(link);
       },
+      onCustomActionClick(press) {
+        if (!level.currentViewRequest || level.retainedView
+            || !requestCanRender(level.lookupToken, level.activeCandidate, level)) return;
+        pressCustomAction(level, press);
+      },
       onKanjiClick: (character, result, candidate, link) => showKanji(character, result, candidate, link, level),
       onNoteEditingChange: (editing) => onNoteEditingChange(editing, level),
       onResultsRendered: rendered => bindResultActions(rendered, level),
@@ -2525,10 +2787,12 @@
         && requestCanRender(token, level.activeCandidate, level),
     };
     // The primary result's autoplay waits until its definitions are revealed,
-    // whichever tab or expansion binds.
+    // whichever tab or expansion binds, and a first reply's until the whole
+    // list replaces it.
     audio.bind(rendered.audioButtons, {
       ...context,
-      ...("lookupStats" in rendered ? { autoplayHeld: () => request?.blur?.autoplayHeld === true } : {}),
+      autoplayHeld: () => request?.partial === true
+        || ("lookupStats" in rendered && request?.blur?.autoplayHeld === true),
     });
     mining.bind(rendered.miningActions, { ...context, getRequest: result => {
       const candidate = level.activeCandidate;
@@ -2551,9 +2815,9 @@
         // Once the records have profiles, each dictionary's direction and
         // target language travel beside its display name (docs/languages.md 12).
         ...(readingProfiles === null ? {} : miningLanguageFields(result, request)),
-        // Experimental Netflix mining: the root popup's pinned cue, and for the
-        // root lookup the whole cue as its sentence.
-        ...(netflixMiningEnabled() ? globalThis.HDNetflix.miningFields(rootLevel.activeCandidate?.netflixObservation,
+        // Experimental Netflix and YouTube mining: the root popup's pinned cue,
+        // and for the root lookup the whole cue as its sentence.
+        ...(videoMiningEnabled() ? VIDEO_SITE.api().miningFields(rootLevel.activeCandidate?.videoObservation,
           level === rootLevel ? candidate : null) : {}),
       };
     } });
@@ -2562,6 +2826,67 @@
     wordStatusActions.bind(rendered.miningActions, { ...context, buttons: themeHost.renderer === "default",
       ...(readingProfiles === null ? {} : { fields: profileFields(requestProfile(request)),
         language: requestProfile(request)?.language ?? "ja" }) });
+    syncCustomActions(level);
+  }
+
+  // More custom buttons (docs/custom-buttons-and-templates.md). The entry a
+  // custom button acts on: the one whose row holds it, which in Default is the
+  // result its shared header shows.
+  function customButtonEntry(level, button) {
+    return (level.entryMining ?? []).findIndex(item =>
+      ("customActions" in item ? item.customActions : item.actions)?.contains(button) === true);
+  }
+
+  // An action button shows only where its action has something to act on:
+  // View notes on an entry with notes in Anki, a pronunciation button where
+  // the entry has pronunciation.
+  function syncCustomActions(level) {
+    if (!level?.popup || !level.entryMining) return;
+    for (const button of level.popup.querySelectorAll(".gsm-hoshidicts-custom-action-button")) {
+      const index = customButtonEntry(level, button);
+      const item = level.entryMining[index];
+      const action = button.dataset.customAction;
+      let available = index >= 0;
+      if (available && action === "viewNotes") available = mining.canViewNotes(level, item);
+      else if (available && (action === "playAudio" || action === "playAudioFromSource")) {
+        available = level.entryAudio?.[index]?.button?.isConnected === true;
+      }
+      if (button.hidden === !available) continue;
+      // A button that hides under the keyboard hands its focus to the row.
+      const focused = shadow?.activeElement === button;
+      button.hidden = !available;
+      if (focused && !available) button.parentElement?.querySelector("button:not([hidden]):not(:disabled)")?.focus();
+    }
+  }
+
+  function pressCustomAction(level, { button, value, prefill }) {
+    const entry = customButtonEntry(level, button);
+    if (entry < 0) return;
+    if (value.type === "action") {
+      runKeybindAction(value, { preventDefault() {}, stopPropagation() {} }, level, entry);
+      return;
+    }
+    // A script button: user scripts listen inside the popup's root and read
+    // the entry from `detail` (docs/user-scripts.md).
+    button.dispatchEvent(new CustomEvent(SCRIPT_BUTTON_EVENT, { bubbles: true, detail: JSON.stringify({
+      id: value.id, label: value.label, entry,
+      word: String(prefill.term ?? ""), reading: String(prefill.reading ?? ""), sentence: String(prefill.sentence ?? ""),
+    }) }));
+  }
+
+  // A user script runs a button action as a press of that button would, on
+  // the entry whose row holds the event's target, or the current entry.
+  function onScriptAction(event) {
+    if (typeof event.detail !== "string") return;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    if (!globalThis.HDReaderOptions.BUTTON_ACTIONS.some(action => action.id === request?.action)) return;
+    const level = levels.find(candidate => candidate.popup?.contains(event.target) && !candidate.popup.hidden);
+    if (!level?.view || !level.currentViewRequest || level.retainedView) return;
+    const entry = customButtonEntry(level, event.target);
+    const argument = typeof request.argument === "string" ? request.argument : "";
+    runKeybindAction({ action: request.action, argument }, { preventDefault() {}, stopPropagation() {} },
+      level, entry >= 0 ? entry : undefined);
   }
 
   // Counts are kept per language (docs/languages.md 4.3): Japanese's
@@ -2877,10 +3202,10 @@
   function show(candidate, level = rootLevel) {
     level.activeCandidate = candidate;
     level.activeSignature = candidateSignature(candidate);
-    // A Netflix subtitle line is pinned as the popup opens, so adding the note
-    // after the line has gone still records that line.
-    if (level === rootLevel && candidate.sourceDepth === -1 && netflixMiningEnabled()) {
-      candidate.netflixObservation ??= globalThis.HDNetflix.observe(candidate.anchor);
+    // A Netflix or YouTube subtitle line is pinned as the popup opens, so
+    // adding the note after the line has gone still records that line.
+    if (level === rootLevel && candidate.sourceDepth === -1 && videoMiningEnabled()) {
+      candidate.videoObservation ??= VIDEO_SITE.api().observe(candidate.anchor);
     }
     // The body may have been replaced, or the player may have entered fullscreen.
     mountHost();
@@ -2913,6 +3238,7 @@
       level.view?.destroy();
       level.popup?.remove();
     }
+    reportChildPopups();
     // Removing a pane can uncover surviving fallback source paint.
     highlighter?.refresh();
     if (restoreFocus && focused && source?.isConnected) source.focus({ preventScroll: true });
@@ -3158,7 +3484,7 @@
     const signature = [key, ...keybindModifiers(event)].join();
     const continuing = wheelGesture?.level === level && wheelGesture.signature === signature
       && event.timeStamp - wheelGesture.timeStamp < WHEEL_GESTURE_GAP_MS;
-    const travel = continuing ? wheelGesture.travel + Math.abs(event.deltaY) : WHEEL_NOTCH_PX;
+    const travel = continuing ? wheelGesture.travel + Math.abs(event.deltaY || event.deltaX) : WHEEL_NOTCH_PX;
     const presses = Math.floor(travel / WHEEL_NOTCH_PX);
     let handled = continuing;
     for (let press = 0; press < presses; press += 1) handled = runKeybinds(event, level, key) || handled;
@@ -3174,7 +3500,7 @@
   // The popup's wheel belongs to the popup. Readers such as ttu turn pages from
   // wheel events on their body, and a pane that cannot scroll further (or has
   // nothing to scroll) would otherwise chain the gesture into the page.
-  function onPopupWheel(event) {
+  function onPopupWheel(event, level) {
     event.stopPropagation();
     if (event.defaultPrevented || event.ctrlKey) return;
     const popup = event.currentTarget;
@@ -3182,6 +3508,12 @@
       if (canScrollBy(node, event.deltaX, event.deltaY)) return;
     }
     event.preventDefault();
+    // The pinned header is outside the definition pane's scroll ancestors.
+    const scroll = level.view.scrollElement;
+    let unit = 1;
+    if (event.deltaMode === 1) unit = 16;
+    else if (event.deltaMode === 2) unit = scroll.clientHeight;
+    scroll.scrollTop += event.deltaY * unit;
   }
 
   function canScrollBy(element, deltaX, deltaY) {
@@ -3309,7 +3641,9 @@
   async function restoreTermRender(previous, focusTarget, level = rootLevel) {
     audio?.retire(level);
     mining?.retire(level);
-    if (previous.generation !== currentGeneration || !sameDictionaryContents(previous.dictionaries, dictionaries)) {
+    // A first reply's view returns with the whole list.
+    if (previous.request?.partial || previous.generation !== currentGeneration
+        || !sameDictionaryContents(previous.dictionaries, dictionaries)) {
       const restoring = executeViewRequest(previous.request, level, previous.viewport);
       const token = level.lookupToken;
       if (await restoring && token === level.lookupToken && level.currentViewRequest === previous.request) {
@@ -3459,6 +3793,10 @@
     return false;
   }
 
+  // The results a new lookup's first reply carries: the popup draws one
+  // before the rest.
+  const FIRST_REPLY_RESULTS = 1;
+
   async function executeTermRequest(request, level = rootLevel, replayOptions = null) {
     audio?.retire(level);
     mining?.retire(level);
@@ -3475,14 +3813,27 @@
       level.noteEditing = false;
     }
     level.view?.hideImagePreview();
-    let reply;
+    // A new lookup asks first for only the result its popup draws at once.
+    // A replay, or a lookup for a chosen dictionary tab, needs the whole list,
+    // and an exact lookup keeps only results that match it whole, which the
+    // first may not be. Nor may it be the first of a list that SubMiner's
+    // character dictionaries reorder.
+    const progressive = replayOptions === null && !request.selectedDictionaryTab
+      && !(request.exactSelection || request.candidate.linkAnchor)
+      && characterPresentation(request) === null;
+    let reply, whole = null;
     try {
       // The first hover pays for the popup host and the stylesheet fetch; run
       // them alongside the lookup instead of ahead of it.
       [, reply] = await Promise.all([
         ensureUi(),
-        sendRequest("hd_lookup", request.payload),
+        sendRequest("hd_lookup", progressive ? { ...request.payload, firstResults: FIRST_REPLY_RESULTS } : request.payload),
       ]);
+      if (reply.partial === true) {
+        // The engine finds the rest while the first result renders.
+        whole = sendRequest("hd_lookup", request.payload);
+        whole.catch(() => {});
+      }
     } catch (error) {
       return handleRequestFailure(request, token, error, level, replayOptions);
     }
@@ -3491,13 +3842,57 @@
     if (!requestCanRender(token, request.candidate, level)) {
       return;
     }
-    noteGeneration(reply.generation, level);
-    let results = (Array.isArray(reply.results) ? reply.results : [])
+    request.partial = whole !== null;
+    const rendered = renderTermReply(reply, request, token, level, replayOptions);
+    // The lookup counts as answered once its first result shows; the rest
+    // follows on its own.
+    if (rendered && whole) void completeTermRequest(request, token, level, whole);
+    return rendered;
+  }
+
+  // A word with many matches, such as a kana word that shares its reading
+  // with dozens, shows its first result as fast as a word with few. The whole
+  // list replaces it as a replay would once it has painted (#811). Its first
+  // result is the same, so the visit's count, blur and autoplay carry over.
+  async function completeTermRequest(request, token, level, whole) {
+    let reply;
+    try {
+      [reply] = await Promise.all([whole,
+        new Promise(resolve => window.requestAnimationFrame(() => window.setTimeout(resolve, 0)))]);
+    } catch (error) {
+      handleRequestFailure(request, token, error, level, { preserveViewControls: true });
+      return;
+    }
+    if (!requestCanRender(token, request.candidate, level)) return;
+    request.partial = false;
+    // A Note draft keeps the first result until the form closes.
+    if (hasProtectedNote(level.depth)) {
+      level.deferredRefresh = request;
+      return;
+    }
+    renderTermReply(reply, request, token, level, { preserveViewControls: true, painted: true });
+  }
+
+  // The dictionaries of the request's profile when SubMiner ranks character
+  // names among them, else null: the engine's order then stands.
+  function characterPresentation(request) {
+    const presentation = dictionaryPresentation(readingProfiles === null ? null : requestProfile(request));
+    return globalThis.SubMinerHachidori?.hasCharacterDictionary(presentation) ? presentation : null;
+  }
+
+  function termResults(reply, request) {
+    const results = (Array.isArray(reply.results) ? reply.results : [])
       .filter((result) => result && result.term
         && (!(request.exactSelection || request.candidate.linkAnchor)
           || result.matched === request.payload.text));
-    results = globalThis.SubMinerHachidori?.prioritizeCharacterResults(
-      results, request.payload.options, dictionaryPresentation()) ?? results;
+    const presentation = characterPresentation(request);
+    return presentation === null ? results
+      : globalThis.SubMinerHachidori.prioritizeCharacterResults(results, request.payload.options, presentation);
+  }
+
+  function renderTermReply(reply, request, token, level, replayOptions) {
+    noteGeneration(reply.generation, level);
+    const results = termResults(reply, request);
     if (results.length === 0) {
       return handleTermMiss(request, reply.dictionaryCount, token, level, replayOptions);
     }
@@ -4006,6 +4401,9 @@
   }
 
   function updateModifierState(event) {
+    modifierEvent = event;
+    // A rule's key, held or released, may name another profile to read as.
+    if (chooseReaderProfile()) applyReaderOptions(readerOptions(), optionsStorageRevision);
     const property = MODIFIER_PROPERTIES.get(options.activationKey);
     if (property) activationPressed = event[property] === true;
     // Every mouse event reports the held buttons, so a release the page never
@@ -4196,7 +4594,7 @@
   }
 
   function onPopupMouseMove(event, level) {
-    if (popupResize) return;
+    if (popupResize || touchInput) return;
     if (disposed || !options.hoverEnabled || level.retired) {
       return;
     }
@@ -4233,7 +4631,7 @@
   }
 
   function onMouseMove(event) {
-    if (popupResize) return;
+    if (popupResize || touchInput) return;
     if (disposed || !options.hoverEnabled) {
       return;
     }
@@ -4333,7 +4731,7 @@
   }
 
   function onMouseDown(event) {
-    if (disposed) {
+    if (disposed || touchInput) {
       return;
     }
     editedSincePointerMoved = true;
@@ -4469,7 +4867,7 @@
   }
 
   function onMouseUp(event) {
-    if (disposed) return;
+    if (disposed || touchInput) return;
     const button = activationButton();
     if (button && event.button === button.button) {
       if (scanPress?.button === event.button && scanPress.cancelRelease) event.preventDefault();
@@ -4482,11 +4880,81 @@
     finishSelectionDrag({ dismissClick: true });
   }
 
-  // A middle click on a word the scan press looked up opens no new tab.
+  // Touch (#782). A phone has no hover and no activation key, so a tap on a
+  // word looks it up at once, whatever Reading → Activation says, as in
+  // Yomitan, and a tap elsewhere dismisses the popups as a click does. The
+  // mouse events a browser derives from a tap follow its release, where they
+  // would cancel the lookup as a press on text and dismiss it as a click, so
+  // the mouse handlers leave a finger's input to these. Pointer events arrive
+  // even on a page that cancels its touch events. A finger that travels pans,
+  // a second finger pinches, and a long press that selects text leaves the
+  // selection lookup to read it. Travel is measured on screen: a phone shows a
+  // page with no viewport tag zoomed out, where a finger's wobble spans many
+  // CSS pixels (#809).
+  const TAP_SLOP_PX = 10;
+
+  function onPointerDown(event) {
+    touchInput = event.pointerType === "touch";
+    touchTap = touchInput && event.isPrimary
+      ? { pointerId: event.pointerId, x: event.clientX, y: event.clientY, selection: selectedText() }
+      : null;
+  }
+
+  function selectedText() {
+    return window.getSelection()?.toString() ?? "";
+  }
+
+  function onPointerMove(event) {
+    if (event.pointerType !== "touch") touchInput = false;
+    else if (touchTap?.pointerId === event.pointerId && tapTravelled(event, touchTap)) touchTap = null;
+  }
+
+  function onPointerCancel() {
+    touchTap = null;
+  }
+
+  function tapTravelled(event, tap) {
+    const travel = Math.hypot(event.clientX - tap.x, event.clientY - tap.y);
+    return travel * globalThis.visualViewport.scale > TAP_SLOP_PX;
+  }
+
+  function onPointerUp(event) {
+    const tap = touchTap;
+    touchTap = null;
+    if (disposed || tap?.pointerId !== event.pointerId || tapTravelled(event, tap)) return;
+    const selection = selectedText();
+    if (selection !== "" && selection !== tap.selection) return;
+    const { clientX, clientY, target } = event;
+    // The popup's own press and click take a tap inside it.
+    if (isOurNode(target) || pointInsidePopup(clientX, clientY)) return;
+    editedSincePointerMoved = true;
+    if (!options.hoverEnabled || !lookUpTap(clientX, clientY, target)) dismissPopups();
+  }
+
+  // Whether the tap keeps the popups: it looked up a word, tapped the one
+  // shown again, or a Note draft or focused popup control holds the view.
+  // A text field is for typing.
+  function lookUpTap(clientX, clientY, target) {
+    if (hasProtectedNote() || focusBlocksScan(null)) return true;
+    if (isEditingElement(target)) return false;
+    lastPointer = { clientX, clientY, target };
+    const candidate = resolveCandidate(clientX, clientY);
+    if (!candidate) return false;
+    const signature = candidateSignature(candidate);
+    cancelScanDwell();
+    clearHideTimer();
+    clearCursorExitTimer();
+    // The selection a long press left behind no longer speaks for the reader.
+    activeSelectionCandidate = null;
+    if (!rootHolds(candidate, signature)) lookupCandidate(candidate, signature);
+    return true;
+  }
+
+  // A scan click on a word opens no new tab or context menu.
   function onAuxClick(event) {
     if (scanPress?.button !== event.button) return;
     if (scanPress.cancelClick) event.preventDefault();
-    scanPress = null;
+    if (event.type !== "contextmenu") scanPress = null;
   }
 
   function onPageFocusIn() {
@@ -4628,8 +5096,9 @@
     return (activeReadingProfile()?.text ?? JAPANESE_TEXT_RULES).isText(text);
   }
 
+  // `entry` is the entry a custom button acts on; a key acts on the current one.
   function runKeybindAction({ action, argument }, event,
-    level = levels.findLast((item) => item.popup && !item.popup.hidden)) {
+    level = levels.findLast((item) => item.popup && !item.popup.hidden), entryIndex = undefined) {
     if (action === "close") return closeFromKeybind(event);
     if (action === "scanSelectedText" || action === "scanTextAtSelection") {
       if (!options.hoverEnabled) return false;
@@ -4643,10 +5112,13 @@
       if (!argument || optionsStorageRevision < 0) return false;
       // A profile key toggles in the profile of the popup the keybind acts on,
       // or the active one, and only when that language has what the key
-      // needs (docs/languages.md 7.3).
+      // needs (docs/languages.md 7.3); a reader key in the reader's profile.
       const layer = globalThis.HDReaderOptions;
-      const profile = readingProfiles === null ? null
-        : (level?.view && !level.popup.hidden ? requestProfile(level.currentViewRequest) : activeReadingProfile());
+      let profile = null;
+      if (PROFILE_READER_KEYS.includes(argument)) profile = readerProfile();
+      else if (readingProfiles !== null) {
+        profile = level?.view && !level.popup.hidden ? requestProfile(level.currentViewRequest) : activeReadingProfile();
+      }
       const requirement = layer.OPTION_REQUIREMENTS[argument];
       const scoped = profile !== null && layer.PROFILE_OPTION_KEYS.includes(argument);
       if (scoped && requirement && !layer.optionRequirementMet(requirement.requires, profile.language,
@@ -4665,7 +5137,7 @@
       return true;
     }
     if (!level?.view || level.popup.inert) return false;
-    const entry = level.view.currentEntryIndex();
+    const entry = entryIndex ?? level.view.currentEntryIndex();
     switch (action) {
       case "nextEntry":
       case "previousEntry":
@@ -4681,13 +5153,13 @@
       case "historyForward":
         return navigateForward(level);
       case "addNote":
-      case "viewNotes": {
         // The entry's own button: the lookup row may also hold a shown result's row.
         // A click on the pending spinner adds anyway; Add note waits for the check.
-        const state = action === "addNote" ? "add" : "view";
         return clickKeybindControl([...(level.entryMining?.[entry]?.actions.children ?? [])]
-          .find(child => child.matches(`.gsm-hoshidicts-mine-button[data-action="${state}"]:not([data-state="checking"])`)));
-      }
+          .find(child => child.matches('.gsm-hoshidicts-mine-button[data-action="add"]:not([data-state="checking"])')));
+      // The notes the entry found or wrote, also beside Overwrite or Add duplicate.
+      case "viewNotes":
+        return mining.viewNotes(level, level.entryMining?.[entry]);
       case "playAudio":
       case "playAudioFromSource": {
         const button = level.entryAudio?.[entry]?.button;
@@ -4705,7 +5177,8 @@
   // Switch to the next language (docs/languages.md 16.2): the profile after the
   // active one, in the records' order, becomes this browser's active profile.
   function switchLanguage() {
-    if (readingProfiles === null || readingProfiles.size < 2) return false;
+    if (readingProfiles === null || readingProfiles.size < 2
+        || !globalThis.HDReaderOptions.languagesEnabled(storedOptionsRecord)) return false;
     const ids = [...readingProfiles.keys()];
     const next = ids[(ids.indexOf(activeProfileId()) + 1) % ids.length];
     // A choice made meanwhile in another page wins the race; its storage event
@@ -4737,8 +5210,7 @@
     const modifiers = keybindModifiers(event);
     // A pending lookup counts as its popup: Escape has always cancelled one,
     // as it does one still waiting for the pointer to rest.
-    const popupScope = Boolean(rootLevel.popup && !rootLevel.popup.hidden)
-      || pendingCandidateLookup !== null || activeSelectionCandidate !== null || scanDwell !== null;
+    const popupScope = rootPopupEngaged();
     const characterInput = (modifiers.length === 0 || modifiers.join() === "shift")
       && (event.key?.length === 1 || event.key === "Process");
     for (const bind of options.keybinds) {
@@ -4809,6 +5281,8 @@
 
   function onWindowBlur() {
     stopPopupResize();
+    // A key released while the window had no focus is never reported.
+    modifierEvent = null;
     if (!disposed && overlayMode) {
       // An overlay host moves focus between itself and the game while the
       // reader stays in the page (#403), so blur dismisses nothing and keeps a
@@ -4971,6 +5445,11 @@
     if (disposed || area !== "local") {
       return;
     }
+    afterLanguageLayer(changes.options?.newValue, () => adoptStorageChanges(changes));
+  }
+
+  function adoptStorageChanges(changes) {
+    if (disposed) return;
     let changed = false;
     const previousLevelCount = levels.length;
     let dictionaryChanged = false;
@@ -4995,19 +5474,20 @@
       changed ||= dictionaryChanged;
     }
     // Another active profile: the reader takes its options and dictionaries.
-    if (readingProfiles !== null && activeBefore !== null && activeProfileId() !== activeBefore) {
-      reprofileHighlights(true);
-      if (!optionsAdopted) {
-        const adoption = applyReaderOptions(activeReadingProfile().options, optionsStorageRevision);
-        changed ||= adoption.lookupChanged;
-        presentationChanged ||= adoption.presentationChanged;
-      }
-      if (!stateAdopted) {
-        const adoption = adoptDictionaryView(normalizeDictionaryState(activeDictionaryView(storedDictionaryRecord)));
-        dictionaryChanged ||= adoption.dictionaryChanged;
-        presentationChanged ||= adoption.presentationChanged;
-        changed ||= adoption.dictionaryChanged;
-      }
+    // Other rules or another default may also change the profile it reads as.
+    const activeChanged = readingProfiles !== null && activeBefore !== null && activeProfileId() !== activeBefore;
+    const readerChanged = chooseReaderProfile(true);
+    if (activeChanged) reprofileHighlights(true);
+    if ((activeChanged || readerChanged) && !optionsAdopted && readingProfiles !== null) {
+      const adoption = applyReaderOptions(readerOptions(), optionsStorageRevision);
+      changed ||= adoption.lookupChanged;
+      presentationChanged ||= adoption.presentationChanged;
+    }
+    if (activeChanged && !stateAdopted) {
+      const adoption = adoptDictionaryView(normalizeDictionaryState(activeDictionaryView(storedDictionaryRecord)));
+      dictionaryChanged ||= adoption.dictionaryChanged;
+      presentationChanged ||= adoption.presentationChanged;
+      changed ||= adoption.dictionaryChanged;
     }
     if (changes.lookupStats) adoptLookupStatsDescriptor(changes.lookupStats.newValue, changes);
     if (changes.wordStatusOverrides) adoptWordStatusOverrides(changes.wordStatusOverrides.newValue, true);
@@ -5025,8 +5505,10 @@
     if (revision <= optionsStorageRevision) return { lookupChanged: false, presentationChanged: false };
     storedOptionsRecord = stored ?? null;
     rebuildReadingProfiles();
-    // With profiles the reader's options are the active profile's (8.1).
-    return { ...applyReaderOptions(activeReadingProfile()?.options ?? projectHostOptions(stored), revision), adopted: true };
+    // With profiles the reader's options are the active profile's (8.1), read
+    // as the reader's profile says.
+    chooseReaderProfile(true);
+    return { ...applyReaderOptions(readerOptions() ?? projectHostOptions(stored), revision), adopted: true };
   }
 
   function applyReaderOptions(next, revision) {
@@ -5067,14 +5549,16 @@
     const adoption = { lookupChanged,
       presentationChanged: (summaryChanged || imageSourceChanged || metadataChanged) && next.hoverEnabled };
     if (activationChanged) {
-      activationPressed = false;
+      // A modifier that became the activation key while it is held, as a
+      // rule's key does (docs/profiles.md 7.2), is already pressed.
+      activationPressed = modifierEvent?.[MODIFIER_PROPERTIES.get(next.activationKey)] === true;
       activationCode = null;
     }
     optionsStorageRevision = revision;
     options = next;
     if (activationChanged) syncHostAttention();
     if (docsProbeStyle && !docsEnabled()) releaseDocsProbe();
-    syncNetflix();
+    syncVideoSite();
     if (customButtonsChanged || readingProfiles !== null) {
       for (const level of levels) syncCustomButtons(level);
     }
@@ -5116,7 +5600,7 @@
     // After the appearance, so a changed theme's palette is on the host.
     syncWordHighlights();
     if (sizeChanged) for (const level of levels) level.view?.hideImagePreview();
-    const cssChanged = customStyle?.update(options.customPopupCss);
+    const cssChanged = customStyle?.update(globalThis.HDReaderOptions.userPopupStyles(options));
     if (highlightChanged) {
       for (const level of levels) level.view?.setSourceHighlightEnabled(options.sourceHighlightEnabled);
     }
@@ -5185,9 +5669,10 @@
     // The search page's clipboard monitor searches only lookup-worthy text, and
     // nothing while a Note is being written or saved (#639). Its echoed query
     // takes click lookups (#656), and runs keybind actions such as Add note on
-    // Enter (search.js).
+    // Enter (search.js). Its switches give way to child popups (#808).
     const reader = Object.freeze({ scanSelectedText, dock: dockResults, search, lookUpOnClick, isLookupWorthy,
-      holdsNote: () => hasProtectedNote(), act: runAction });
+      holdsNote: () => hasProtectedNote(), act: runAction,
+      onChildPopups: (listener) => { childPopupsListener = listener; } });
     globalThis.HDReaderReady = new Promise(resolve => {
       storageReady = () => { resolveStoredOptions(); resolve(reader); };
     });
@@ -5198,19 +5683,25 @@
       chrome.runtime.onMessage?.addListener(onWordStatusChanged);
       chrome.storage.local.get({ dictionaryState: null, options: DEFAULT_OPTIONS, lookupStats: null,
         wordStatusOverrides: null, [LANGUAGE_SELECTION_KEY]: null }, (stored) => {
-        try {
-          if (disposed || chrome.runtime.lastError) return;
-          languageSelection ??= stored?.[LANGUAGE_SELECTION_KEY] ?? null;
-          adoptWordStatusOverrides(stored?.wordStatusOverrides, false);
-          const optionsAdoption = adoptOptions(stored && stored.options);
-          const adoption = adoptDictionaryState(stored && stored.dictionaryState);
-          adoptLookupStatsDescriptor(stored && stored.lookupStats);
-          if (optionsAdoption.lookupChanged || adoption.dictionaryChanged) {
-            invalidateStoredState(adoption.dictionaryChanged);
-          } else if (optionsAdoption.presentationChanged || adoption.presentationChanged) updateDictionaryPresentation();
-        } finally {
+        if (disposed || chrome.runtime.lastError) {
           storageReady();
+          return;
         }
+        afterLanguageLayer(stored?.options, () => {
+          try {
+            if (disposed) return;
+            languageSelection ??= stored?.[LANGUAGE_SELECTION_KEY] ?? null;
+            adoptWordStatusOverrides(stored?.wordStatusOverrides, false);
+            const optionsAdoption = adoptOptions(stored && stored.options);
+            const adoption = adoptDictionaryState(stored && stored.dictionaryState);
+            adoptLookupStatsDescriptor(stored && stored.lookupStats);
+            if (optionsAdoption.lookupChanged || adoption.dictionaryChanged) {
+              invalidateStoredState(adoption.dictionaryChanged);
+            } else if (optionsAdoption.presentationChanged || adoption.presentationChanged) updateDictionaryPresentation();
+          } finally {
+            storageReady();
+          }
+        });
       });
     } catch {
       // Without storage access the defaults are still usable.
@@ -5222,10 +5713,15 @@
     // an overlay drag and a scan button's press are the reader's, not the
     // browser's.
     const observe = { capture: true, passive: true };
+    document.addEventListener("pointerdown", onPointerDown, observe);
+    document.addEventListener("pointermove", onPointerMove, observe);
+    document.addEventListener("pointerup", onPointerUp, observe);
+    document.addEventListener("pointercancel", onPointerCancel, observe);
     document.addEventListener("mousemove", onMouseMove, observe);
     document.addEventListener("mousedown", onMouseDown, { capture: true });
     document.addEventListener("mouseup", onMouseUp, { capture: true });
     document.addEventListener("auxclick", onAuxClick, { capture: true });
+    document.addEventListener("contextmenu", onAuxClick, { capture: true });
     document.addEventListener("selectionchange", onSelectionChange);
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("focusin", onPageFocusIn, observe);

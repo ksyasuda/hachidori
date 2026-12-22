@@ -1,7 +1,7 @@
 // The search page (#610) as the extension page that holds it (#644). Chrome
 // and Firefox run no user script in an extension page, so the search box, its
 // results and the reader live in a sandboxed frame, search-frame.html, where
-// Design → Custom JavaScript runs as it does on a web page. The frame has no
+// Advanced → User scripts run as they do on a web page. The frame has no
 // extension APIs: this page answers for it over one MessagePort, which
 // search-bridge.js offers it. The user's script shares the frame's
 // document and globals with the reader, so whatever this page serves the
@@ -23,6 +23,7 @@ import "./reader-options.js";
 import { CLIPBOARD_TARGET, createClipboardMonitor } from "./search-clipboard.js";
 import { openSearchHistory } from "./search-history.js";
 import { renderTemplateChoices, withBuiltinTemplate } from "./search-templates.js";
+import { FOCUS_SEARCH_BOX } from "./search-window.js";
 import { applyPageTheme } from "./settings-dom.js";
 
 // The requests the reader sends, by target. test/search-bridge.test.mjs keeps
@@ -107,8 +108,9 @@ export function searchHistoryRequests(history, { settings, page }) {
 }
 
 // Answers the frame on `port` until the returned function closes it. `page`
-// hears when the frame shows its themed page, when its reader is ready and
-// when text is copied there. `history` ({ requests, onChange }) answers the
+// hears when the frame shows its themed page, when its reader is ready,
+// when text is copied there and when a child popup covers or uncovers the
+// switches' place. `history` ({ requests, onChange }) answers the
 // frame's history requests and tells it of every change.
 export function serveSearchFrame(api, port, store, page, history = null) {
   // The ring's keys of the records this frame wrote, the only ones it may update.
@@ -140,7 +142,7 @@ export function serveSearchFrame(api, port, store, page, history = null) {
         if (!request) throw new Error(`The search page cannot ask its history to ${data.op}.`);
         return request(data.args ?? {});
       });
-    } else if (["shown", "ready", "copied"].includes(data?.kind)) {
+    } else if (["shown", "ready", "copied", "covered", "uncovered"].includes(data?.kind)) {
       page[data.kind]();
     }
   };
@@ -190,20 +192,21 @@ export function connectSearchFrame({ window, frame, serve, connection, reload })
   });
 }
 
-// The user's script, where it runs on web pages: once the worker has
-// registered it (custom-javascript.js), which Chrome's Allow User Scripts or
-// Firefox's userScripts permission allows.
-async function userScript(api) {
+// The user scripts' JavaScript, in the order web pages run it: once the worker
+// has registered it (custom-javascript.js), which Chrome's Allow User Scripts
+// or Firefox's userScripts permission allows. The bridge is a file, not code.
+async function userScripts(api) {
   try {
     const [script] = await api.userScripts.getScripts({ ids: [SCRIPT_ID] });
-    return script?.js?.find(source => typeof source.code === "string")?.code ?? "";
+    return script?.js?.flatMap(source => (typeof source.code === "string" ? [source.code] : [])) ?? [];
   } catch {
-    return "";
+    return [];
   }
 }
 
 // Yomitan's search page clipboard monitor (#639; yomidevs/yomitan@ac1d839
-// ext/js/display/search-display-controller.js): text with Japanese in it,
+// ext/js/display/search-display-controller.js): text with Japanese in it (with
+// profiles, text in the language used for lookups; docs/languages.md 8.5),
 // copied in any tab or program, is searched in the frame, as a paste is, up
 // to Yomitan's 1,000 characters, which is all the offscreen document sends.
 // Only that text reaches the frame, which the user's script shares: other
@@ -415,17 +418,24 @@ async function start() {
   const lines = openSearchHistory({ indexedDB: window.indexedDB });
   const history = { onChange: lines.onChange, requests: searchHistoryRequests(lines, { settings: () => options,
     page: async () => ((await chrome.windows.getCurrent()).type === "popup" ? "popup" : "tab") }) };
-  const customJavaScript = await userScript(chrome);
+  const scripts = await userScripts(chrome);
   frame.className = "search-frame";
   frame.title = "Hachidori Search";
   let port = null;
   const clipboardSwitch = document.getElementById("search-clipboard");
-  const page = clipboardMonitor(clipboardSwitch, (text) => { port?.postMessage({ kind: "clipboard", text }); },
-    () => activeLanguage(storedOptions, languageSelection));
+  // The switches give way to a child popup that the frame says lies under
+  // them (#808): nothing this page draws can go beneath the frame's popups.
+  const header = clipboardSwitch.closest(".search-shell-header");
+  const page = {
+    ...clipboardMonitor(clipboardSwitch, (text) => { port?.postMessage({ kind: "clipboard", text }); },
+      () => activeLanguage(storedOptions, languageSelection)),
+    covered() { header.classList.add("search-shell-covered"); },
+    uncovered() { header.classList.remove("search-shell-covered"); },
+  };
   connectSearchFrame({ window, frame,
     serve: (offered) => { port = offered; return serveSearchFrame(chrome, offered, store, page, history); },
     connection: sandboxed => ({ id: chrome.runtime.id, manifest: chrome.runtime.getManifest(),
-      customJavaScript: sandboxed ? customJavaScript : "" }),
+      userScripts: sandboxed ? scripts : [] }),
     reload: () => location.reload() });
   frame.src = "search-frame.html";
   document.body.append(frame);
@@ -448,6 +458,17 @@ async function start() {
     if (!handBack || !event.pointerType) return;
     handBack = false;
     setTimeout(() => { frame.focus(); }, 0);
+  });
+  // The browser shortcuts and the toolbar menu's Search bring this page
+  // forward with its box focused and its text selected (search-window.js).
+  const tab = chrome.tabs.getCurrent();
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.target !== FOCUS_SEARCH_BOX) return;
+    void tab.then((current) => {
+      if (message.tabId !== current?.id) return;
+      frame.focus();
+      port?.postMessage({ kind: "key", key: "Escape" });
+    });
   });
   // The page's own keys work from the switch too, as they did when it shared
   // the page's document (search.js): Escape selects the box's text and Ctrl+U

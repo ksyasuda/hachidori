@@ -1,5 +1,14 @@
 # Browser benchmark
 
+## Popup backdrop
+
+`node benchmark/popup-backdrop.mjs <before-ref>` alternates that revision's and
+this checkout's production popup stylesheet on the same 200-paragraph reading
+page in pinned Chrome. Each of five samples opens/closes the popup 40 times,
+once per frame. It reports renderer main-thread `Performance.TaskDuration` in
+milliseconds, excluding GPU/compositor work and lookup latency. Use the same
+fontconfig and machine for both variants; the JSON records Chrome and the CPU.
+
 ## Hash index residency
 
 `index-residency.mjs` compares the original resident baseline (`43535b1b`), the rebuilt resident
@@ -1083,10 +1092,16 @@ where sandboxed Chrome cannot start; do not use it for untrusted archives.
 
 ## Anki duplicate index
 
+The [mining request benchmark](../docs/anki-mining-requests.md) measures
+normal readiness and Add request counts through the production worker, with
+text, screenshot and pronunciation cases against an isolated fake endpoint.
+It reports repeated timings with a configurable per-request delay, separately
+from the real-Anki benchmarks below.
+
 The focused [duplicate-index benchmark](../docs/anki-duplicate-index-benchmark.md)
 alternates two equivalent service-level View-readiness outcomes for the same
-known duplicate: an eligible cache miss followed by status plus live preflight
-repair, and a warm canonical-index positive returning the same exact IDs with
+known duplicate: an eligible cache miss followed by status plus native preflight
+checking, and a warm canonical-index positive returning the primed IDs with
 zero Anki requests. Setup, complete refreshes, browser messaging and DOM work
 are excluded. The JSON includes every raw sample, action counts and environment
 details. The driver refuses AnkiConnect's standard port and verifies the
@@ -1177,3 +1192,13 @@ Needs `xvfb-run` and puppeteer-core (`HDW_PUPPETEER` if it is not under
 `~/.cache/hachidori-e2e`). The host is shut down through a quit file rather
 than a signal: an abruptly killed Electron cannot re-register the extension's
 service worker on the next launch with the same profile.
+
+## Dictionary navigation
+
+`node benchmark/dictionary-navigation.mjs <before-ref>` compares the production
+`HDPopup.findDifferentDictionary` from that revision and this checkout, using
+1, 50 and 500 rendered entries with 30 dictionary cards each. It checks the
+normal-path destination, warms both functions and alternates their order across
+five samples of 10,000 searches. Geometry is fixed synthetic data: the timings
+exclude DOM layout, scrolling, painting and lookup latency. JSON output includes
+the baseline revision, input sizes, runtime and CPU.

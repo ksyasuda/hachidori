@@ -4,7 +4,7 @@ import test from "node:test";
 import "../extension/reader-options.js";
 import { createAnkiMiningService, verifyAnkiFields } from "../extension/anki-mining.js";
 import { buildAnkiFields } from "../extension/anki-values.js";
-import { AnkiTransportError, createAnkiGateway } from "../extension/anki.js";
+import { AnkiTransportError, createAnkiGateway, describeAnkiConnectError } from "../extension/anki.js";
 import { createAnkiDuplicateIndex } from "../extension/anki-index-cache.js";
 import { lookupAnkiIndex, lookupAnkiIndexMany } from "../extension/anki-index.js";
 import { answerAnkiConnect } from "./anki-connect-fake.mjs";
@@ -37,7 +37,7 @@ function testIndex(resolve = async () => []) {
 }
 
 function fixture() {
-  let config = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic",
+  let config = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic", duplicateScope: "all",
     fields: { ...globalThis.HDReaderOptions.normaliseOptions({}).anki.fields, expression: "Front", definition: "Back" } };
   let exists = false, discovers = 0;
   const calls = [];
@@ -112,7 +112,7 @@ test("explicit add-anyway skips indexed and native duplicate checks without chan
   }
 });
 
-test("mining readiness shares its short source-backed cache and skips Anki when no model is configured", async () => {
+test("mining readiness shares its configuration cache and skips Anki when no model is configured", async () => {
   const f = fixture();
   const [a, b] = await Promise.all([f.service.status(), f.service.status()]);
   assert.equal(a.available, true);
@@ -125,7 +125,7 @@ test("mining readiness shares its short source-backed cache and skips Anki when 
 });
 
 test("View readiness uses only the canonical cache and a live preflight repairs a positive miss", async () => {
-  const config = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic",
+  const config = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic", duplicateScope: "all",
     fields: { ...globalThis.HDReaderOptions.normaliseOptions({}).anki.fields, expression: "Front" } };
   let cachedIds = [], liveLookups = 0, discoveries = 0;
   const duplicateIndex = {
@@ -291,7 +291,7 @@ test("submissions recheck inside one queue so stale cross-tab preflight cannot a
   assert.deepEqual(second.noteIds, [123]);
   assert.equal(f.calls.filter(action => action === "addNote").length, 1);
   assert.equal(f.calls.filter(action => action === "canAddNotesWithErrorDetail").length, 2);
-  assert.equal(f.discovers, 3, "each mutation refreshes authoritative model fields");
+  assert.equal(f.discovers, 1, "unchanged configuration reuses discovered model fields");
 });
 
 test("a committed note with failed readback skips enrichment and stale configuration never reaches mutation", async () => {
@@ -367,7 +367,7 @@ test("an ambiguous mutation failure is not retried or reported as a confirmed fa
 
 test("mining releases a queued unsent mutation but keeps a dispatched transport failure uncertain", async t => {
   for (const dispatched of [false, true]) await t.test(dispatched ? "dispatched" : "queued", async () => {
-    const config = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic",
+    const config = { ...globalThis.HDReaderOptions.normaliseOptions({}).anki, model: "Basic", duplicateScope: "all",
       fieldTemplates: {
         Front: { value: "{expression}", overwriteMode: "overwrite" },
         Back: { value: "{definition}", overwriteMode: "overwrite" },
@@ -623,7 +623,7 @@ function sceneFixture(fieldTemplates, saved = null) {
     term: { expression: "声明", reading: "せいめい", rules: "", glossaries: [], frequencies: [], pitches: [] },
     trace: [], sentence, matchOffset, matched: "声明", popupSelectionText: "", searchQuery: "声明", documentTitle,
     dictionaryAliases: {}, dictionaryIds: {}, frequencyDictionaries: [], ...extra });
-  return { state, service, lookup, submit: async (...args) => service.submit(await lookup(...args)) };
+  return { state, service, lookup, gateway: f.gateway, submit: async (...args) => service.submit(await lookup(...args)) };
 }
 
 test("an update from a lookup whose sentence is only its word leaves the note's sentence fields as they are", async () => {
@@ -646,6 +646,31 @@ test("an update from a lookup whose sentence is only its word leaves the note's 
   assert.equal((await f.submit("声明を読んだ。", { documentTitle: "Novel" })).state, "updated");
   assert.deepEqual(f.state.updates.at(-1), { sentence: `${scene}${sceneGroup("スキナーの", "")}${sceneGroup("", "を読んだ。")}`,
     sentenceFurigana: `${furiganaScene}<span class="group">スキナーの<b>声明</b></span><span class="group"><b>声明</b>を読んだ。</span>` });
+});
+
+// Issue #698: AnkiConnect refuses, before writing, to change a note that Anki's
+// Browser or an Edit window shows. That is a definite failure the reader may
+// retry once the window is closed, not an unconfirmed write.
+test("an update refused because an Anki editor shows the note fails definitely and succeeds once it is closed", async () => {
+  const f = sceneFixture({ word: { value: "{expression}", overwriteMode: "skip" },
+    miscInfo: { value: "{document-title}", overwriteMode: "overwrite" } }, { word: "声明", miscInfo: "Page" });
+  let editorOpen = true;
+  const invoke = f.gateway.invoke;
+  f.gateway.invoke = async (action, params) => {
+    if (action === "updateNoteFields" && editorOpen) {
+      throw new Error(describeAnkiConnectError("Close the affected editor before this API write, even if its content is saved."));
+    }
+    return invoke(action, params);
+  };
+  await assert.rejects(f.submit("声明"), error => {
+    assert.match(error.message, /Browser or an Edit window has it open/u);
+    assert.doesNotMatch(error.message, /could not be confirmed/u);
+    return true;
+  });
+  assert.deepEqual(f.state.fields, { word: "声明", miscInfo: "Page" });
+  editorOpen = false;
+  assert.equal((await f.submit("声明")).state, "updated");
+  assert.deepEqual(f.state.fields, { word: "声明", miscInfo: "Search" });
 });
 
 test("a word-only update keeps a sentence field in every mode and leaves an empty one empty, while a new note takes the word", async () => {
@@ -883,7 +908,8 @@ test("a popup's batched readiness gives every entry its per-entry reply for a fi
       assert.deepEqual(batch.replies, single.replies, `${behavior}/${scope}: every entry keeps its per-entry reply`);
       if (behavior === "overwrite") continue;
       const fieldReads = scope === "model" ? [] : ["modelNamesAndIds", "multi[modelFieldNames,modelFieldNames,modelFieldNames]"];
-      assert.deepEqual(batch.requests, [...fieldReads, "multi[findNotes,findNotes]", "notesInfo", "canAddNotesWithErrorDetail"],
+      assert.deepEqual(batch.requests, scope === "model" ? ["canAddNotesWithErrorDetail"]
+        : [...fieldReads, "multi[findNotes,findNotes]", "notesInfo", "canAddNotesWithErrorDetail"],
         `${behavior}/${scope}: one lookup and one add check for the whole popup`);
       assert.ok(single.requests.length > batch.requests.length * 2);
     }
@@ -900,7 +926,7 @@ test("a popup's batched readiness gives every entry its per-entry reply for a fi
 // Experimental Netflix mining routes the presets' blank sentence-audio field.
 function netflixMining({ model, fields, fieldTemplates, netflixMining = true }) {
   const base = globalThis.HDReaderOptions.DEFAULT_ANKI_TEMPLATE;
-  let config = { ...base, url: "http://127.0.0.1:8765", apiKey: "", model, deck: "Default", fieldTemplates, netflixMining };
+  let config = { ...base, url: "http://127.0.0.1:8765", apiKey: "", model, deck: "Default", fieldTemplates, netflixMining, duplicateScope: "all" };
   const rendered = [];
   const gateway = {
     async discover() { return { connected: true, model, models: [model], decks: ["Default"], fields, errors: [] }; },
@@ -980,4 +1006,20 @@ test("a filled sentence-audio field is kept and a custom note type uses its own 
     Back: { value: "{sentence}<br>{sentence-audio}", overwriteMode: "overwrite" } } });
   assert.equal((await custom.preflight({ netflix: NETFLIX_CUE })).sentenceAudio, true);
   assert.equal(Object.hasOwn(await custom.preflight({}), "sentenceAudio"), false);
+});
+
+test("a YouTube request is routed like a Netflix one, by YouTube mining's switch", async () => {
+  const youtubeCue = { cue: { movieId: "Ab3dEf6hI9k", startMs: 2000, endMs: 4200 } };
+  const f = netflixMining({ model: "Kiku", fields: ["Expression", "SentenceAudio", "Picture"], netflixMining: false,
+    fieldTemplates: { Expression: { value: "{expression}", overwriteMode: "overwrite" },
+      SentenceAudio: { value: "", overwriteMode: "coalesce" }, Picture: { value: "{gif}", overwriteMode: "coalesce" } } });
+  // Netflix mining's switch is not YouTube's.
+  assert.equal(Object.hasOwn(await f.preflight({ youtube: youtubeCue }), "sentenceAudio"), false);
+  f.change({ youtubeMining: true });
+  const reply = await f.preflight({ youtube: youtubeCue });
+  assert.deepEqual([reply.sentenceAudio, reply.gif, reply.screenshot], [true, true, true]);
+  assert.equal(f.rendered.at(-1).SentenceAudio.value, "{sentence-audio}");
+  assert.equal((await f.preflight({ youtube: { unavailable: "live" } })).sentenceAudio, true);
+  // YouTube's switch does not make a Netflix request one.
+  assert.equal(Object.hasOwn(await f.preflight({ netflix: NETFLIX_CUE }), "sentenceAudio"), false);
 });

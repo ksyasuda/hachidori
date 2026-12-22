@@ -1,6 +1,6 @@
 # Hachidori privacy policy
 
-Last updated: 3 November 2026.
+Last updated: 8 November 2026.
 
 Hachidori helps you read Japanese with local dictionaries and save selected
 study material to Anki. It is maintained by Autumn (Bee). For privacy questions
@@ -32,7 +32,7 @@ in this browser profile: they are not sent anywhere, linked browsers do not
 share them, and backups do not include them. The same Settings section turns
 this off (the lines already kept stay), sets how many lines are kept (10,000
 unless you change it) and has **Clear history**, which deletes them.
-Custom JavaScript you save can read and change them on the search page.
+User scripts you add can read and change them on the search page.
 
 Your browser profile stores imported dictionaries and their indexes, personal
 dictionary entries, preferences, dictionary update settings, local lookup
@@ -77,6 +77,14 @@ Settings → Sharing downloads a pinned Hachidori Relay release from GitHub and
 its download hosts. They receive ordinary network information, including your
 IP address and the requested resource. The download does not send your
 dictionaries, lookup text, settings, or Anki data to GitHub.
+
+**Script Store.** **Check for scripts**, in the Script Store under Settings →
+Advanced → User scripts, downloads the list of shared scripts from GitHub,
+which receives ordinary network information, including your IP address.
+Nothing is downloaded until you press it, and nothing else is sent.
+**Install** copies a script into your user scripts, where its JavaScript runs
+on the pages you open, as scripts you add yourself do, and can read and change
+those pages.
 
 **Pronunciation.** Playing or listing pronunciations, testing an audio source,
 and mining a note with pronunciation audio can send the word and/or reading to
@@ -178,7 +186,7 @@ is sent to your configured AnkiConnect server with the note. When linked, it is
 captured in this browser, transferred to the host only for that submission, and
 sent by the host to its configured AnkiConnect server.
 
-## Netflix sentence audio and GIF (experimental)
+## Netflix sentence audio, GIF and preview image (experimental)
 
 Settings → Advanced → Experimental features → **Netflix mining** is off by
 default. While it is on, Hachidori reads the Japanese subtitle files that
@@ -193,14 +201,49 @@ the line first if you had not heard all of it. When a field maps `{gif}`, or
 before the sound goes through Hachidori, Hachidori replays that one line and
 records the tab while it plays: its audio, and for `{gif}` also its video
 frames. That recording exists only in the memory of a hidden Hachidori frame in
-that tab until it is cut to the line and encoded. The line is sent as a WAV for
+that tab until it is cut to the line and encoded. The line is sent as an MP3 for
 `{sentence-audio}` and a short looping GIF for `{gif}` to your configured
 AnkiConnect server with the note. Audio that no field maps is discarded, and
 turning the switch off frees the kept audio and keeps no more. Where no GIF can
-be made, a `{gif}` field gets the ordinary page screenshot instead. Still
-pictures are otherwise taken only by the ordinary page screenshot above. A
-browser linked to another Hachidori does not record Netflix lines, and neither
+be made, a `{gif}` field gets the ordinary page screenshot instead. With the
+switch on, `{screenshot}` for a note from a subtitle is the ordinary page
+screenshot cut down to the video's picture. Where that picture is black, and
+for any other note on a watch page, it is Netflix's own seek-preview image of
+that moment, read from Netflix's player in that page instead. Either goes to
+Anki with the note like any screenshot. A browser
+linked to another Hachidori does not record Netflix lines, and neither
 does Firefox, which lets extensions neither record a tab nor read the sound.
+
+## YouTube sentence audio, GIF and video frame
+
+Settings → Anki → Video mining → **YouTube mining** is on by default. While it
+is on, Hachidori reads the caption file that YouTube's own player loads on
+`https://www.youtube.com/` pages, in that page, and keeps its text and timing
+only in the page's memory; it requests nothing from YouTube itself. The video's sound is kept and cut as for Netflix above: the last 30
+seconds heard at normal speed, in the page's memory, and a line goes to your
+configured AnkiConnect server only when you add a note that maps
+`{sentence-audio}`. A `{gif}` field gets a short looping GIF of the line,
+recorded from the tab as for Netflix and cut to the video. With the switch on,
+`{screenshot}` for a note from a caption is the frame the video shows, read
+from the video in that page, instead of the whole visible page; it goes to
+Anki with the note like any screenshot. Nothing of it leaves the page otherwise. A linked
+browser does not record YouTube lines, and Firefox records no line audio or
+GIF.
+
+## Crunchyroll sentence audio and GIF (experimental)
+
+Settings → Advanced → Experimental features → **Crunchyroll mining** is off by
+default. Crunchyroll's Japanese subtitles come from a user script you install,
+such as the Script Store's Jimaku Player, which fetches them from jimaku.cc
+with your own jimaku.cc API key ([user scripts](user-scripts.md)). While the
+switch is on, Hachidori keeps the subtitle timing that script hands it in the
+page's memory and requests nothing from Crunchyroll. The video's sound is kept
+and cut as for Netflix above: the last 30 seconds heard at normal speed, in
+the page's memory, and a line goes to your configured AnkiConnect server only
+when you add a note that maps `{sentence-audio}`. A `{gif}` field gets a short
+looping animation of the line, recorded from the tab as for Netflix and cut to
+the video. Nothing of it leaves the page otherwise. A linked browser
+does not record Crunchyroll lines, and Firefox records no line audio or GIF.
 
 ## Backups, retention and deletion
 

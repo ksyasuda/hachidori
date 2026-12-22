@@ -5,8 +5,8 @@
 // docks its popup over the results area. The page follows the popup theme as
 // Settings does, and the popup is the reader's own, with its theme, Anki,
 // pronunciation, tabs and child popups. This page is search-frame.html, the
-// sandboxed frame search.html holds under its header so that Custom JavaScript
-// runs here too (#644); search-bridge.js lends it the extension APIs.
+// sandboxed frame search.html holds under its header so that user scripts
+// run here too (#644); search-bridge.js lends it the extension APIs.
 //
 // It keeps each line it searches in its history (docs/search-history.md). Up
 // and Down in the box walk back and forward through it as a shell's do; in the
@@ -23,6 +23,7 @@ import { loadReaderScripts } from "./reader-page.js";
 import { createNavigation, firstSelectable, ROW_STAY, rowKey, stopAt, textRows } from "./search-lines.js";
 import { renderTemplateChoices } from "./search-templates.js";
 import { applyPageTheme } from "./settings-dom.js";
+import { convertToKana, convertToKanaIME } from "./vendor/yomitan/language/ja/japanese-wanakana.js";
 
 const bridge = globalThis.HDSearchBridge;
 // Settings → Advanced → Get debug info includes what failed here.
@@ -300,6 +301,20 @@ async function walkHistory(direction) {
 }
 input.addEventListener("input", () => { walk = null; });
 
+// Reading → Search page → Convert romaji to kana (#769), Yomitan's
+// enableWanakana and its converter: while the page reads Japanese, Latin
+// letters typed or pasted into the box become hiragana, capitals katakana, as
+// they go in. An n or ny just before the caret waits for the next letter, so
+// nn and n' make ん before a vowel. An IME's composition is left to it.
+const convertsRomaji = () => options.searchRomajiConversion && (input.dataset.language ?? "ja") === "ja";
+input.addEventListener("input", (event) => {
+  if (event.isComposing || !convertsRomaji()) return;
+  const { kanaString, newSelectionStart } = convertToKanaIME(input.value, input.selectionStart);
+  if (kanaString === input.value) return;
+  input.value = kanaString;
+  input.setSelectionRange(newSelectionStart, newSelectionStart);
+});
+
 // The search page's keybinds (Settings → Keybinds, On the search page), each
 // where it applies: the history's lines in the box, the cursor in the searched
 // text, and there also a reader action such as Add note. Held, the moves repeat.
@@ -365,6 +380,9 @@ function describeKeys() {
 // somewhere else of the user's choosing. The results cover the hint, which
 // would show through a translucent popup. The line goes into the history.
 function search(source = "typed") {
+  // A typed search ends the romaji: the n left waiting becomes ん. A line from
+  // the history, the clipboard or a paste outside the box is searched as it is.
+  if (source === "typed" && walk === null && convertsRomaji()) input.value = convertToKana(input.value);
   const text = input.value.trim();
   if (!reader || !text) return;
   walk = null;
@@ -451,6 +469,14 @@ document.addEventListener("keydown", (event) => {
   if (typed && (!modified || (event.ctrlKey && event.key === "Backspace")) && !typingTarget(document.activeElement)) {
     input.focus({ preventScroll: true });
   }
+});
+
+// Tab from the searched text, or past the results' last control, comes back to
+// the box and selects its text, ready for the next query (#768), rather than
+// leaving the page. Shift+Tab and every other control keep their order.
+document.getElementById("search-wrap").addEventListener("focus", () => {
+  input.focus();
+  input.select();
 });
 
 // What search.html's Clipboard monitor (#639) reads: text with Japanese in it,
@@ -615,16 +641,18 @@ bridge.onHistory((change) => {
 });
 
 
-// Design → Custom JavaScript, the user script web pages run (custom-javascript.js),
-// once the reader is ready, as a user script runs at document_idle after the
-// content scripts. search.html hands it over only where the worker registered
-// it, which Chrome's Allow User Scripts or Firefox's permission allows. The
-// frame's sandbox allows eval for this alone; inline script stays blocked.
-function runCustomJavaScript(code) {
+// Advanced → User scripts, the JavaScript web pages run (custom-javascript.js),
+// once the reader is ready, as user scripts run at document_idle after the
+// content scripts: each package's source in list order, so one that throws
+// does not stop the next. search.html hands them over only where the worker
+// registered them, which Chrome's Allow User Scripts or Firefox's permission
+// allows. The frame's sandbox allows eval for this alone; inline script stays
+// blocked.
+function runUserScript(code) {
   try {
-    (0, eval)(code); // NOSONAR: the user's own Custom JavaScript, as their user script; see above.
+    (0, eval)(code); // NOSONAR: the user's own user script, as web pages run it; see above.
   } catch (error) {
-    console.error("hachidori: Custom JavaScript failed on the search page:", error);
+    console.error("hachidori: a user script failed on the search page:", error);
   }
 }
 
@@ -646,6 +674,20 @@ try {
   input.focus();
   reader = await loadReaderScripts(document, chrome, "searchReader");
   reader.dock(document.getElementById("search-results"));
+  // search.html's switches lie over this frame's header, above anything the
+  // frame draws, so they would cover a child popup's buttons (#808). They
+  // give way while a child popup overlaps their place, which this document's
+  // invisible copies keep.
+  const switches = document.querySelectorAll(".search-header :is(.lookup-enable, .search-template)");
+  let covered = false;
+  reader.onChildPopups((rects) => {
+    const places = [...switches].map(element => element.getBoundingClientRect());
+    const overlaps = rects.some(rect => places.some(place => rect.left < place.right && place.left < rect.right
+      && rect.top < place.bottom && place.top < rect.bottom));
+    if (overlaps === covered) return;
+    covered = overlaps;
+    bridge.notify(covered ? "covered" : "uncovered");
+  });
   // Reading → Search page → Look up words with a click (#656). While the
   // history's keys are on, a click on a character the cursor can rest on moves
   // the cursor there and looks the word up from it; any other click is the
@@ -670,7 +712,7 @@ try {
     pressed = false;
     if (!clickMoved && cursorWord.textContent === "") sayCursorWord();
   });
-  if (connection.customJavaScript) runCustomJavaScript(connection.customJavaScript);
+  for (const code of connection.userScripts) runUserScript(code);
   status.textContent = "Type or paste a word above, then press Enter.";
   submit.disabled = false;
   // The Clipboard monitor starts.

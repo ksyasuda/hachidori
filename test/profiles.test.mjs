@@ -16,6 +16,16 @@ const golden = JSON.parse(read("test/data/profiles-golden.json"));
 const LANGUAGES = JSON.parse(read("test/data/profile-languages.json"));
 
 const plain = value => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+// These shared media settings and Show えい as a long vowel were added after
+// the pre-profile recording.
+// Keep its original values and hashes authoritative for every older key.
+function beforeVideoFormats(value) {
+  const options = Object.fromEntries(Object.entries(plain(value))
+    .filter(([key]) => !["videoAudioFormat", "videoAudioBitrate", "videoImageFormat", "videoImageQuality",
+      "pitchAccentLongEi"].includes(key)));
+  delete options.experimental?.avifScreenshots;
+  return options;
+}
 
 // A fresh reader-options.js, optionally beside a registry of fixture packs.
 // Its results are copied into this realm, except a result that is one of the
@@ -58,13 +68,13 @@ const goldenInputs = golden.entries.map(entry => ({ entry, input: entry.undefine
 test("every stored record the existing suites use projects exactly as before profiles", () => {
   const options = readerOptions();
   for (const { entry, input } of goldenInputs) {
-    const normalised = plain(options.normaliseOptions(input));
+    const normalised = beforeVideoFormats(options.normaliseOptions(input));
     assert.deepEqual(normalised, { ...golden.defaults, ...decode(entry.normalised) });
     assert.equal(sha256(normalised), entry.normalisedSha256);
-    assert.equal(sha256(plain(options.projectStoredOptions(input))), entry.storedSha256);
+    assert.equal(sha256(beforeVideoFormats(options.projectStoredOptions(input))), entry.storedSha256);
     // The Japanese profile of a single-profile record is today's projection.
-    assert.equal(sha256(plain(options.projectOptions(input, "ja"))), entry.normalisedSha256);
-    assert.equal(sha256(plain(options.projectOptions(input, "ja", { masked: false }))), entry.normalisedSha256);
+    assert.equal(sha256(beforeVideoFormats(options.projectOptions(input, "ja"))), entry.normalisedSha256);
+    assert.equal(sha256(beforeVideoFormats(options.projectOptions(input, "ja", { masked: false }))), entry.normalisedSha256);
   }
   assert.ok(golden.entries.length > 700, "the golden covers the suites' records");
 });
@@ -72,7 +82,7 @@ test("every stored record the existing suites use projects exactly as before pro
 test("the registry changes nothing for a single-profile record", () => {
   const options = readerOptions(LANGUAGES);
   for (const { entry, input } of goldenInputs) {
-    assert.equal(sha256(plain(options.projectOptions(input, "ja"))), entry.normalisedSha256);
+    assert.equal(sha256(beforeVideoFormats(options.projectOptions(input, "ja"))), entry.normalisedSha256);
   }
 });
 
@@ -224,6 +234,40 @@ test("applyOptionsPatch writes global keys to the top level and profile keys to 
   assert.throws(() => options.applyOptionsPatch(stored, { scanLength: 3 }, "en"), /profile that does not exist/u);
   // A patch of global keys alone needs no profile, in any shape.
   assert.equal(options.applyOptionsPatch(stored, { hoverEnabled: true }, "en").hoverEnabled, true);
+});
+
+// docs/profiles.md 7.1: activation and the popup's behaviour and size are
+// profile keys, and a record from when they were global seeds every profile.
+test("each profile starts from the reader keys the installation had, and then keeps its own", () => {
+  const options = readerOptions(LANGUAGES);
+  for (const key of options.PROFILE_READER_KEYS) {
+    assert.ok(options.PROFILE_OPTION_KEYS.includes(key), `${key} is a profile key`);
+    assert.equal(options.GLOBAL_OPTION_KEYS.includes(key), false, `${key} is no global key`);
+  }
+  const stored = { ...withProfiles(), lookupMode: "hover", activationKey: "Alt", popupNestingMaxDepth: 3 };
+  stored.profiles[1].settings.activationKey = "Control";
+  const ja = options.projectOptions(stored, "ja");
+  assert.deepEqual([ja.lookupMode, ja.activationKey, ja.popupWidthPx, ja.popupNestingMaxDepth], ["hover", "Alt", 640, 3]);
+  assert.equal(options.projectOptions(stored, "ar").activationKey, "Control", "a profile's own value wins");
+  assert.equal(options.projectOptions(stored, "ar").lookupMode, "hover");
+  // One profile's edit leaves the others with what they had, and the write
+  // moves the keys into the profiles.
+  const next = options.applyOptionsPatch(stored, options.validateOptionsPatch({ lookupMode: "activation", popupWidthPx: 400 }), "ar");
+  for (const key of options.PROFILE_READER_KEYS) assert.equal(Object.hasOwn(next, key), false, `${key} left the top level`);
+  assert.deepEqual([next.profiles[0].settings.lookupMode, next.profiles[0].settings.activationKey,
+    next.profiles[0].settings.popupWidthPx], ["hover", "Alt", 640]);
+  assert.deepEqual([next.profiles[1].settings.lookupMode, next.profiles[1].settings.activationKey,
+    next.profiles[1].settings.popupWidthPx], ["activation", "Control", 400]);
+  assert.equal(options.projectOptions(next, "ja").lookupMode, "hover");
+  assert.deepEqual(options.applyOptionsPatch(next, {}), next, "the moved record is stable");
+  // A backup from before the move reads as the same record in today's layout.
+  assert.deepEqual(options.applyOptionsPatch(options.withReaderKeysInProfiles(stored), {}), options.applyOptionsPatch(stored, {}));
+  assert.equal(Object.hasOwn(options.withReaderKeysInProfiles(stored), "lookupMode"), false);
+  // The retired `modifier` of an old linked browser's patch is the named profile's.
+  const legacy = options.applyOptionsPatch(next, options.validateOptionsPatch({ modifier: "ctrl" }), "ja");
+  assert.deepEqual([legacy.profiles[0].settings.lookupMode, legacy.profiles[0].settings.activationKey], ["activation", "Control"]);
+  assert.equal(legacy.profiles[1].settings.activationKey, "Control");
+  assert.throws(() => options.applyOptionsPatch(next, { lookupMode: "hover" }, "en"), /profile that does not exist/u);
 });
 
 test("applyOptionsPatch is today's write for a single-profile record", () => {
@@ -519,43 +563,6 @@ test("a language request changes no dictionary and the last language stays", asy
   assert.match(reply.error, /last language/u);
 });
 
-test("a first-run choice makes the language the only profile, once, while setup is at its start", async () => {
-  const welcome = { schemaVersion: 1, revision: 1, startedAt: "2026-11-01T00:00:00.000Z", stage: "welcome", completedAt: null,
-    dictionaries: { outcomes: {}, totalSeconds: null, continued: false, selectionsApplied: [], recordedRuns: [] }, anki: null };
-  const { fromEngine, stored } = backgroundWorker({ options: { revision: 1, popupTheme: "auto", scanLength: 14 }, setupState: welcome });
-  const message = { type: "hd_profile_cas", action: "add", language: "ar", firstRun: true, baseRevision: 0,
-    state: { dictionaries: [], profiles: { ar: { dictionaries: [], groups: [] } } } };
-  let reply = await fromEngine(message);
-  assert.equal(reply.ok, true, reply.error);
-  const options = stored("options");
-  assert.deepEqual(options.profiles.map(profile => profile.id), ["ar"]);
-  assert.equal(options.profiles[0].settings.scanLength, 14, "edits made before setup move into the profile");
-  assert.equal(options.profiles[0].settings.popupTheme, "auto");
-  assert.deepEqual(options.profiles[0].packSettings, { vowelMarks: "show" });
-  // A retry after a lost reply does no harm.
-  reply = await fromEngine({ ...message, baseRevision: 1 });
-  assert.equal(reply.ok, true, reply.error);
-  assert.deepEqual(stored("options").profiles.map(profile => profile.id), ["ar"]);
-  // Japanese at first run is refused once setup has a language.
-  reply = await fromEngine({ ...message, language: "en", baseRevision: 1,
-    state: { dictionaries: [], profiles: { en: { dictionaries: [], groups: [] } } } });
-  assert.equal(reply.ok, false);
-  assert.equal(reply.errorCode, "already-set-up");
-});
-
-test("choosing Japanese at first run keeps a Japanese-only installation's settings and writes nothing", async () => {
-  const welcome = { schemaVersion: 1, revision: 1, startedAt: "2026-11-01T00:00:00.000Z", stage: "welcome", completedAt: null,
-    dictionaries: { outcomes: {}, totalSeconds: null, continued: false, selectionsApplied: [], recordedRuns: [] }, anki: null };
-  const options = { revision: 4, scanLength: 14, anki: { model: "Basic", deck: "Mining" } };
-  const { fromEngine, stored } = backgroundWorker({ options, setupState: welcome });
-  const reply = await fromEngine({ type: "hd_profile_cas", action: "add", language: "ja", firstRun: true, baseRevision: 0,
-    state: { dictionaries: [], profiles: { ja: { dictionaries: [], groups: [] } } } });
-  assert.equal(reply.ok, true, reply.error);
-  assert.equal(reply.converted, true, "the records keep the single-profile shape");
-  assert.deepEqual(stored("options"), options);
-  assert.equal(stored("dictionaryState"), undefined);
-});
-
 test("erasing a language empties its document, drops its counts and marks, and keeps Japanese's", async () => {
   const records = profileRecords();
   records.options.profiles.push({ id: "en", language: "en", settings: {}, packSettings: {} });
@@ -598,6 +605,95 @@ test("the language choice is installation-local and written only once the record
   assert.equal(reply.errorCode, "profile-missing");
   reply = await worker({ type: "hd_language_selection_write", baseRevision: 1, autoSwitch: true });
   assert.deepEqual(stored("languageSelection"), { revision: 2, activeProfileId: "ar", autoSwitch: true });
+});
+
+// Design 4.4 and 8.1: language rules are part of this browser's selection,
+// written whole, in their stored shape, and only for profiles that exist.
+test("language rules are written whole with the language selection and name existing profiles", async () => {
+  const { worker, stored } = backgroundWorker(profileRecords());
+  const rules = [{ profileId: "ar", conditions: [{ type: "domain", value: "example.com" },
+    { type: "popupLevel", comparison: "atLeast", level: 1 }] }];
+  let reply = await worker({ type: "hd_language_selection_write", baseRevision: 0, rules });
+  assert.equal(reply.ok, true, reply.error);
+  assert.deepEqual(stored("languageSelection"), { revision: 1, activeProfileId: null, autoSwitch: false, rules });
+  reply = await worker({ type: "hd_language_selection_write", baseRevision: 1, autoSwitch: true });
+  assert.deepEqual(stored("languageSelection").rules, rules, "another field's write keeps the rules");
+  for (const invalid of [[{ profileId: "ar", conditions: [] }], [{ profileId: "ar", conditions: [{ type: "modifier", key: "Fn" }] }],
+    [{ profileId: "ar", conditions: [{ type: "popupLevel", comparison: "atLeast", level: -1 }] }], "ar"]) {
+    reply = await worker({ type: "hd_language_selection_write", baseRevision: 2, rules: invalid });
+    assert.equal(reply.ok, false, JSON.stringify(invalid));
+  }
+  reply = await worker({ type: "hd_language_selection_write", baseRevision: 2,
+    rules: [{ profileId: "en", conditions: [{ type: "modifier", key: "Alt" }] }] });
+  assert.equal(reply.errorCode, "profile-missing");
+  reply = await worker({ type: "hd_language_selection_write", baseRevision: 2, rules: [] });
+  assert.deepEqual(stored("languageSelection"), { revision: 3, activeProfileId: null, autoSwitch: true }, "no rules, no key");
+});
+
+test("the first rule whose conditions all match names the profile of a lookup", () => {
+  const { matchProfileRule } = readerOptions(LANGUAGES);
+  const selection = { revision: 1, rules: [
+    { profileId: "gone", conditions: [{ type: "domain", value: "example.com" }] },
+    { profileId: "en", conditions: [{ type: "domain", value: "*.example.com, youtube.com" }, { type: "modifier", key: "Alt" }] },
+    { profileId: "ar", conditions: [{ type: "url", value: "/arabic/" }] },
+    { profileId: "ja", conditions: [{ type: "popupLevel", comparison: "atLeast", level: 1 }] },
+  ] };
+  const ids = ["ja", "en", "ar"];
+  const at = (href, extra = {}) => matchProfileRule(selection, ids,
+    { hostname: new URL(href).hostname, href, modifiers: [], popupLevel: 0, ...extra });
+  assert.equal(at("https://www.example.com/arabic/", { modifiers: ["Alt"] }), "en", "a subdomain, with the key held");
+  assert.equal(at("https://www.example.com/arabic/"), "ar", "without the key, the next rule");
+  assert.equal(at("https://notexample.com/", { modifiers: ["Alt"] }), null, "a domain matches whole labels");
+  assert.equal(at("https://YouTube.com/watch", { modifiers: ["Shift", "Alt"] }), "en");
+  assert.equal(at("https://other.org/", { popupLevel: 1 }), "ja", "a lookup in the first popup");
+  assert.equal(at("https://other.org/"), null, "no match leaves the choice to the active profile");
+  assert.equal(matchProfileRule({ revision: 1 }, ids, { hostname: "example.com", href: "https://example.com/" }), null);
+});
+
+// The toolbar's "Use {name} on this site" (docs/profiles.md 10).
+test("using a profile on a site adds or extends its website rule, and the site leaves the others", () => {
+  const { rulesWithSiteProfile, matchProfileRule } = readerOptions(LANGUAGES);
+  const ids = ["ja", "p-video", "p-novels"];
+  const site = { hostname: "www.YouTube.com", href: "https://www.youtube.com/watch?v=1" };
+  const domain = (profileId, value) => ({ profileId, conditions: [{ type: "domain", value }] });
+  const use = (rules, profileId, at = site) => rulesWithSiteProfile({ revision: 1, rules }, ids, profileId, at);
+  assert.deepEqual(use([], "p-video"), [domain("p-video", "youtube.com")], "a new rule, without www");
+  assert.deepEqual(use([domain("p-video", "netflix.com")], "p-video"), [domain("p-video", "netflix.com, youtube.com")],
+    "the profile's website rule gains the site");
+  const held = { profileId: "p-novels", conditions: [{ type: "modifier", key: "Alt" }] };
+  assert.deepEqual(use([held, domain("p-video", "youtube.com, netflix.com"), domain("p-novels", "syosetu.com")], "p-novels"),
+    [held, domain("p-video", "netflix.com"), domain("p-novels", "syosetu.com, youtube.com")],
+    "the site moves from one profile's rule to the other's, and other rules stay");
+  assert.deepEqual(use([domain("p-video", "youtube.com")], "ja"), [domain("ja", "youtube.com")],
+    "a rule left without a site goes");
+  // An earlier rule that still matches the page would win, so the site's rule goes first.
+  const address = { profileId: "p-video", conditions: [{ type: "url", value: "/watch" }] };
+  const parent = domain("p-video", "example.com");
+  const first = use([address, domain("p-novels", "syosetu.com")], "p-novels");
+  assert.deepEqual(first, [domain("p-novels", "youtube.com"), address, domain("p-novels", "syosetu.com")]);
+  const sub = { hostname: "video.example.com", href: "https://video.example.com/" };
+  assert.deepEqual(use([parent], "ja", sub), [domain("ja", "video.example.com"), parent]);
+  for (const [rules, at, profileId] of [[first, site, "p-novels"], [use([parent], "ja", sub), sub, "ja"]]) {
+    assert.equal(matchProfileRule({ revision: 1, rules }, ids, { ...at, modifiers: [], popupLevel: 0 }), profileId);
+  }
+  assert.deepEqual(use([domain("p-video", "youtube.com")], "p-video"), [domain("p-video", "youtube.com")], "already so");
+});
+
+// Design 16.3: while Multiple languages is off, lookups use the Japanese
+// profile whatever this browser chose, and the choice is kept for when it is
+// on again.
+test("the active profile is this browser's choice only while Multiple languages is on", () => {
+  const options = readerOptions(LANGUAGES);
+  const off = profileRecords().options;
+  const selection = { revision: 2, activeProfileId: "ar", autoSwitch: true };
+  assert.equal(options.languagesEnabled(off), false, "off, as every experimental feature starts");
+  assert.equal(options.activeProfileId(off, selection), "ja");
+  const on = { ...off, experimental: { multipleLanguages: true } };
+  assert.equal(options.languagesEnabled(on), true);
+  assert.equal(options.activeProfileId(on, selection), "ar");
+  // Without a Japanese profile, the first profile, as for a missing choice.
+  const withoutJapanese = { ...off, profiles: off.profiles.filter(profile => profile.id !== "ja") };
+  assert.equal(options.activeProfileId(withoutJapanese, selection), "ar");
 });
 
 test("counts and marks are kept per language and each write keeps the other languages'", async () => {
@@ -778,17 +874,19 @@ test("an erase whose confirmed document revision is older keeps the document", a
 // Design 4.4 and 16.5: removing the active profile moves lookups to Japanese
 // in the same write, so adding the language back does not make it active
 // (audit-hachi-lang-multi MINOR-1).
-test("removing the active profile moves lookups to Japanese", async () => {
+test("removing the active profile moves lookups to Japanese and removes its language rules", async () => {
   const records = profileRecords();
   records.options.profiles.push({ id: "en", language: "en", settings: {}, packSettings: {} });
   records.dictionaryState.profiles.en = { dictionaries: [], groups: [] };
-  records.languageSelection = { revision: 3, activeProfileId: "en", autoSwitch: true };
+  records.languageSelection = { revision: 3, activeProfileId: "en", autoSwitch: true,
+    rules: [{ profileId: "en", conditions: [{ type: "modifier", key: "Alt" }] }] };
   const { fromEngine, stored } = backgroundWorker(records);
   const state = stored("dictionaryState");
   const reply = await fromEngine({ type: "hd_profile_cas", action: "remove", profileId: "en", language: "en",
     baseRevision: state.revision, state: { dictionaries: state.dictionaries, profiles: { ja: state.profiles.ja, ar: state.profiles.ar } } });
   assert.equal(reply.ok, true, reply.error);
-  assert.deepEqual(stored("languageSelection"), { revision: 4, activeProfileId: "ja", autoSwitch: true });
+  assert.deepEqual(stored("languageSelection"), { revision: 4, activeProfileId: "ja", autoSwitch: true },
+    "its language rules go with it");
 });
 
 // The Japanese view is today's shape, without `targetLanguage`; an older
@@ -800,4 +898,89 @@ test("the Japanese view leaves out targetLanguage, and a view written back keeps
   assert.equal(view.dictionaries.some(row => Object.hasOwn(row, "targetLanguage")), false);
   const merged = profileState.mergeDictionaryView(state, "ja", view, { legacy: true });
   assert.ok(merged.dictionaries.every(row => row.targetLanguage === "en"), JSON.stringify(merged.dictionaries));
+});
+
+// docs/profiles.md 5: a copy of a profile in the same language, its name, and
+// removals that keep what the language's other profiles still read.
+test("a copied profile keeps its language's settings and list under a new id and name", async () => {
+  const records = singleProfileRecords();
+  const { fromEngine, worker, stored } = backgroundWorker(records);
+  const converted = profileState.dictionaryStateWithProfiles(records.dictionaryState);
+  const copy = { dictionaries: converted.profiles.ja.dictionaries,
+    groups: [{ id: "g2", name: "G", dictionaryIds: ["jitendex"] }] };
+  let reply = await fromEngine({ type: "hd_profile_cas", action: "add", language: "ja", copyFrom: "ja",
+    profileId: "p-video", name: "  Video ", baseRevision: 6,
+    state: { dictionaries: converted.dictionaries, profiles: { ...converted.profiles, "p-video": copy } } });
+  assert.equal(reply.ok, true, reply.error);
+  assert.deepEqual(plain(reply.languages), ["ja"]);
+  const [ja, video] = stored("options").profiles;
+  assert.equal(ja.id, "ja");
+  assert.deepEqual({ id: video.id, language: video.language, name: video.name }, { id: "p-video", language: "ja", name: "Video" });
+  assert.deepEqual(video.settings, ja.settings, "a copy keeps every setting, Templates and selections included");
+  assert.deepEqual(stored("dictionaryState").profiles["p-video"], copy);
+  // The state read names each profile's language, which places personal packages.
+  const read = await fromEngine({ type: "hd_state_read" });
+  assert.deepEqual(plain(read.profileLanguages), { ja: "ja", "p-video": "ja" });
+  // A name is written by the options writer, to the profile the request names.
+  const options = stored("options");
+  reply = await worker({ type: "hd_options_write", baseRevision: options.revision, profileId: "p-video", options: {},
+    profileName: "Netflix" });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(stored("options").profiles[1].name, "Netflix");
+  reply = await worker({ type: "hd_options_write", baseRevision: stored("options").revision, profileId: "p-video", options: {},
+    profileName: " " });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(Object.hasOwn(stored("options").profiles[1], "name"), false, "an empty name calls it by its language");
+  // A copy's id names no language, and a copy keeps its source's language.
+  for (const bad of [{ profileId: "en" }, { profileId: "p-video" }, { profileId: "p-x", language: "en" }]) {
+    reply = await fromEngine({ type: "hd_profile_cas", action: "add", language: "ja", copyFrom: "ja", baseRevision: 7,
+      state: { dictionaries: converted.dictionaries, profiles: stored("dictionaryState").profiles }, ...bad });
+    assert.equal(reply.ok, false, JSON.stringify(bad));
+  }
+});
+
+test("removing one of a language's profiles keeps the language's records and the ja profile goes last", async () => {
+  const records = singleProfileRecords();
+  const { fromEngine, stored, storage } = backgroundWorker(records);
+  const converted = profileState.dictionaryStateWithProfiles(records.dictionaryState);
+  let reply = await fromEngine({ type: "hd_profile_cas", action: "add", language: "ja", copyFrom: "ja", profileId: "p-books",
+    baseRevision: 6, state: { dictionaries: converted.dictionaries,
+      profiles: { ...converted.profiles, "p-books": { dictionaries: converted.profiles.ja.dictionaries, groups: [] } } } });
+  assert.equal(reply.ok, true, reply.error);
+  const state = stored("dictionaryState");
+  const without = id => ({ dictionaries: state.dictionaries,
+    profiles: Object.fromEntries(Object.entries(state.profiles).filter(([key]) => key !== id)) });
+  reply = await fromEngine({ type: "hd_profile_cas", action: "remove", profileId: "ja", language: "ja", baseRevision: 7,
+    state: without("ja") });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.errorCode, "profile-original");
+  reply = await fromEngine({ type: "hd_profile_cas", action: "remove", profileId: "p-books", language: "ja", erase: true,
+    baseDocumentRevision: 0, baseRevision: 7, state: without("p-books") });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.errorCode, "language-in-use");
+  await storage.api().local.set({ languageSelection: { revision: 1, activeProfileId: "p-books", autoSwitch: false,
+    rules: [{ profileId: "p-books", conditions: [{ type: "domain", value: "example.com" }] }] } });
+  reply = await fromEngine({ type: "hd_profile_cas", action: "remove", profileId: "p-books", language: "ja", baseRevision: 7,
+    state: without("p-books") });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.converted, true, "one Japanese profile left is the single-profile shape again");
+  assert.equal(Object.hasOwn(stored("options"), "profiles"), false);
+  assert.equal(storage.raw.has("languageSelection"), false);
+});
+
+test("the Profiles switch lets lookups use any Japanese profile; others need Multiple languages", () => {
+  const options = readerOptions(LANGUAGES);
+  const record = { ...profileRecords().options };
+  record.profiles = [...record.profiles, { id: "p-video", language: "ja", name: "Video", settings: {}, packSettings: {} }];
+  const video = { revision: 3, activeProfileId: "p-video", autoSwitch: false };
+  const arabic = { revision: 3, activeProfileId: "ar", autoSwitch: false };
+  assert.equal(options.profilesEnabled(record), false);
+  assert.equal(options.activeProfileId(record, video), "ja", "off, the default Japanese profile");
+  const profilesOn = { ...record, experimental: { profiles: true } };
+  assert.equal(options.activeProfileId(profilesOn, video), "p-video");
+  assert.equal(options.activeProfileId(profilesOn, arabic), "ja", "another language still needs Multiple languages");
+  assert.equal(options.profiles(profilesOn).find(profile => profile.id === "p-video").name, "Video");
+  // Without the ja profile, the first Japanese profile is the Japanese one.
+  const copiesOnly = { ...profilesOn, profiles: profilesOn.profiles.filter(profile => profile.id !== "ja") };
+  assert.equal(options.japaneseProfileId(copiesOnly), "p-video");
 });

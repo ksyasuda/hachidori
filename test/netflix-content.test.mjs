@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import "../extension/netflix-audio.js";
+import { sentenceAudioBase64 } from "../extension/sentence-audio.js";
 
 const require = createRequire(import.meta.url);
 const { JSDOM } = require(require.resolve("jsdom", { paths: [process.env.HACHIDORI_JSDOM
@@ -26,7 +27,9 @@ function netflix(t, { movieId = "81000001", lines = ["お前、こんなとこ�
   { url: `https://www.netflix.com/watch/${movieId}`, runScripts: "outside-only" });
   t.after(() => dom.window.close());
   const { window } = dom;
-  window.chrome = { runtime: { getURL: path => `chrome-extension://hachidori/${path}` } };
+  // The reader imports its modules from the checkout; pages keep the extension's address.
+  window.chrome = { runtime: { getURL: path => (path.endsWith(".js") ? new URL(`../extension/${path}`, import.meta.url).href
+    : `chrome-extension://hachidori/${path}`) } };
   if (lineAudio) window.HDNetflixAudio = { ...globalThis.HDNetflixAudio, createLineAudio: () => lineAudio };
   for (const source of SCRIPTS) window.eval(source);
   const video = window.document.querySelector("video");
@@ -46,6 +49,7 @@ function netflix(t, { movieId = "81000001", lines = ["お前、こんなとこ�
     resolve: observation => plain(api.resolve(observation)),
     miningFields: (...args) => plain(api.miningFields(...args)),
     record: async (...args) => plain(await api.record(...args)),
+    screenshot: async capture => plain(await api.screenshot(capture)),
     setHoverPause: enabled => api.setHoverPause(enabled),
     setLineAudio: enabled => api.setLineAudio(enabled),
   };
@@ -54,6 +58,17 @@ function netflix(t, { movieId = "81000001", lines = ["お前、こんなとこ�
 }
 
 const cueOf = result => result.cue && { startMs: result.cue.startMs, endMs: result.cue.endMs, text: result.cue.text };
+
+test("Netflix title and episode information are pinned with the subtitle for {miscInfo}", t => {
+  const f = netflix(t);
+  const title = f.window.document.createElement("div");
+  title.dataset.uia = "video-title";
+  title.textContent = "Series - S1:E2 - Episode title";
+  f.window.document.body.append(title);
+  const observation = f.netflix.observe(f.spans()[0]);
+  title.textContent = "Next episode";
+  assert.equal(f.netflix.miningFields(observation).miscInfo, "Series - S1:E2 - Episode title");
+});
 
 test("a hovered subtitle line pins its cue and the whole cue becomes the root sentence", t => {
   const f = netflix(t);
@@ -80,6 +95,16 @@ test("a hovered subtitle line pins its cue and the whole cue becomes the root se
   f.window.document.body.append(title);
   assert.equal(f.netflix.observe(title), null);
   assert.deepEqual(f.netflix.miningFields(null, { sentence: "タイトル", matchOffset: 0 }), {});
+});
+
+test("after an ad the hovered line is timed by the episode, as the page says", t => {
+  // A 31 s opening ad: the <video> reads 33 s where the episode is at 2 s.
+  const f = netflix(t, { timeMs: 33_000 });
+  f.subtitle(EPISODE);
+  f.post({ kind: "clock", offsetMs: 31_000 });
+  const observation = f.netflix.observe(f.spans()[1]);
+  assert.equal(observation.mediaTimeMs, 2000);
+  assert.deepEqual(cueOf(f.netflix.resolve(observation)), { startMs: 1000, endMs: 3500, text: "お前、こんなとこで\n何してんの？" });
 });
 
 test("ruby readings are left out of the hovered line", t => {
@@ -239,6 +264,89 @@ test("recording starts the capture, has the page replay the cue, then finishes o
   assert.deepEqual(sent[0], ["hd_netflix_capture_start", { cue, audio: false, gif: true }]);
 });
 
+test("a GIF of a Netflix line is of the video alone: Netflix's drawing hidden, cropped to the picture", async t => {
+  const f = netflix(t);
+  // The player fills jsdom's 1024 × 768 window, so Netflix letterboxes a
+  // 16:9 video in it and pillarboxes a square one.
+  f.video.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1024, bottom: 768, width: 1024, height: 768 });
+  const size = (width, height) => Object.defineProperties(f.video, {
+    videoWidth: { value: width, configurable: true }, videoHeight: { value: height, configurable: true } });
+  let fit = "contain";
+  f.window.getComputedStyle = () => ({ objectFit: fit });
+  const hidden = () => [...f.window.document.querySelectorAll("style")].map(style => style.textContent).join("\n");
+  f.window.document.addEventListener(COMMAND_EVENT, event => {
+    const command = JSON.parse(event.detail);
+    if (command.type === "replay") setTimeout(() => f.post({ kind: "replay", id: command.id, ok: true, anchors: [[5000, 950]] }), 0);
+  });
+  const sent = [];
+  let hiddenWhileRecording = "";
+  const send = async (type, fields) => {
+    sent.push([type, JSON.parse(JSON.stringify(fields)), hidden() !== ""]);
+    if (type === "hd_netflix_capture_start") hiddenWhileRecording = hidden();
+    return type === "hd_netflix_capture_start" ? { sessionId: "s1", padMs: 250 } : { audio: null, gif: null };
+  };
+  const cue = { movieId: "81000001", startMs: 1000, endMs: 3500 };
+  const gifCrop = async () => {
+    sent.length = 0;
+    await f.netflix.record(cue, { send, templateId: "default", audio: false, gif: true });
+    return sent[0][1].crop;
+  };
+  const aspect = 1024 / 768;
+  // A GIF's replay is of the video alone and cropped to it.
+  size(1920, 1080);
+  await f.netflix.record(cue, { send, templateId: "default", audio: false, gif: true });
+  assert.deepEqual(sent.map(([type, fields, wasHidden]) => [type, fields.crop, wasHidden]), [
+    ["hd_netflix_capture_start", { left: 0, top: 0.125, width: 1, height: 0.75, aspect }, true],
+    ["hd_netflix_capture_finish", undefined, true]]);
+  // Its subtitles, controls and overlays go at once, not by their own fade,
+  // and come back once the line is recorded.
+  assert.ok(hiddenWhileRecording.startsWith(".player-timedtext, .watch-video--bottom-controls-container, "),
+    hiddenWhileRecording);
+  assert.ok(hiddenWhileRecording.endsWith(".evidence-overlay { opacity: 0 !important; transition: none !important; }"));
+  assert.equal(hidden(), "");
+  size(1080, 1080);
+  assert.deepEqual(await gifCrop(), { left: 0.125, top: 0, width: 0.75, height: 1, aspect });
+  // A picture that fills its box, or a video with no picture yet, is its box.
+  fit = "fill";
+  assert.deepEqual(await gifCrop(), { left: 0, top: 0, width: 1, height: 1, aspect });
+  size(0, 0);
+  fit = "contain";
+  assert.deepEqual(await gifCrop(), { left: 0, top: 0, width: 1, height: 1, aspect });
+  // A tab recording of the sound alone hides nothing and crops nothing.
+  size(1920, 1080);
+  sent.length = 0;
+  await f.netflix.record(cue, { send, templateId: "default" });
+  assert.deepEqual(sent.map(([type, fields, wasHidden]) => [type, fields.crop, wasHidden]), [
+    ["hd_netflix_capture_start", undefined, false], ["hd_netflix_capture_finish", undefined, false]]);
+});
+
+test("a subtitle note's screenshot is of the video alone: Netflix's drawing hidden while it is taken, cropped to the picture", async t => {
+  const f = netflix(t);
+  f.video.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1024, bottom: 768, width: 1024, height: 768 });
+  Object.defineProperties(f.video, { videoWidth: { value: 1920 }, videoHeight: { value: 1080 } });
+  f.window.getComputedStyle = () => ({ objectFit: "contain" });
+  const hidden = () => [...f.window.document.querySelectorAll("style")].map(style => style.textContent).join("\n");
+  const taken = [];
+  const capture = async crop => {
+    taken.push({ crop: JSON.parse(JSON.stringify(crop)), hidden: hidden() });
+    return { token: "shot", filename: "hachidori-screenshot-a.jpg" };
+  };
+  assert.deepEqual(await f.netflix.screenshot(capture), { token: "shot", filename: "hachidori-screenshot-a.jpg" });
+  assert.deepEqual(taken[0].crop, { left: 0, top: 0.125, width: 1, height: 0.75, aspect: 1024 / 768 });
+  assert.ok(taken[0].hidden.endsWith(".evidence-overlay { opacity: 0 !important; transition: none !important; }"),
+    taken[0].hidden);
+  assert.equal(hidden(), "");
+
+  // Hiding is counted: one picture finishing cannot show it while another is taken.
+  let finishFirst;
+  const first = f.netflix.screenshot(() => new Promise(done => { finishFirst = done; }));
+  await f.netflix.screenshot(async () => assert.notEqual(hidden(), ""));
+  assert.notEqual(hidden(), "", "the first picture is still being taken");
+  finishFirst({});
+  await first;
+  assert.equal(hidden(), "");
+});
+
 // What netflix-audio.js keeps, scripted: `heard` answers each clip in turn
 // (null when the line was not all heard), `covers` whether a span was heard.
 function heardAudio({ ready = true, heard = [], covers = () => false } = {}) {
@@ -285,22 +393,39 @@ test("a line the viewer heard is cut from what was kept: no replay, recorder fra
     { audio: { token: "t1", filename: "hachidori-sentence-audio-a.wav" } });
   assert.deepEqual(audio.calls, ["start", "settled", ["clip", "81000001", 750, 3750]]);
   assert.deepEqual(sent.map(([type, fields]) => [type, fields.templateId]), [["hd_netflix_line_audio", "default"]]);
-  assert.deepEqual(Buffer.from(sent[0][1].data, "base64"), Buffer.from(globalThis.HDNetflixAudio.encodeMonoWav(LINE.samples, 48_000)));
+  assert.equal(sent[0][1].data, await sentenceAudioBase64(LINE.samples, 48_000), "the line, as its MP3");
   assert.equal(replays.length, 0);
   assert.equal(concealed, 0, "nothing is captured, so the reader stays visible");
 
-  // Exact zeros are silence, and nothing is sent; a linked worker holds nothing.
-  const silent = heardAudio({ heard: [{ samples: new Float32Array(480), sampleRate: 48_000 }] });
-  const quiet = netflix(t, { lineAudio: silent.lineAudio });
-  quiet.netflix.setLineAudio(true);
-  sent.length = 0;
-  assert.deepEqual(await quiet.netflix.record(cue, { send, templateId: "default" }), { audio: { unavailable: "silent" } });
-  assert.equal(sent.length, 0);
+  // A linked worker holds nothing.
   assert.deepEqual(await f.netflix.record(cue, { send: async () => ({ unavailable: "linked" }), templateId: "default" }),
     { audio: { unavailable: "linked" } });
   // The switch off stops it.
   f.netflix.setLineAudio(false);
   assert.equal(audio.calls.at(-1), "stop");
+});
+
+test("a line kept as exact zeros is recorded with tab capture, and so are the page's later lines", async t => {
+  // Edge on Windows: the video's sound does not reach Web Audio, but tab capture hears it.
+  const silent = heardAudio({ heard: [{ samples: new Float32Array(480), sampleRate: 48_000 }] });
+  const f = netflix(t, { lineAudio: silent.lineAudio });
+  const replays = answerReplays(f);
+  f.netflix.setLineAudio(true);
+  const cue = { movieId: "81000001", startMs: 1000, endMs: 3500 };
+  const sent = [];
+  const send = async (type, fields) => {
+    sent.push([type, fields.audio]);
+    return type === "hd_netflix_capture_start" ? { sessionId: "s1", padMs: 250 }
+      : { audio: { token: "t1", filename: "a.mp3" }, gif: null };
+  };
+  assert.deepEqual(await f.netflix.record(cue, { send, templateId: "default" }), { audio: { token: "t1", filename: "a.mp3" } });
+  assert.deepEqual(sent, [["hd_netflix_capture_start", true], ["hd_netflix_capture_finish", undefined]]);
+  assert.equal(replays.length, 1);
+  sent.length = 0;
+  await f.netflix.record(cue, { send, templateId: "default" });
+  assert.deepEqual(sent, [["hd_netflix_capture_start", true], ["hd_netflix_capture_finish", undefined]]);
+  assert.equal(replays.length, 2);
+  assert.deepEqual(silent.calls, ["start", "settled", ["clip", "81000001", 750, 3750]], "the kept audio is not asked again");
 });
 
 test("a line stopped partway plays on from where it stands, and one not heard replays audibly", async t => {

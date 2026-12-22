@@ -982,11 +982,8 @@ function buildDocsTile(document, runs) {
 }
 
 async function googleDocsCase() {
-  const { DEFAULT_OPTIONS } = globalThis.HDReaderOptions;
-  const on = { ...DEFAULT_OPTIONS.experimental, googleDocs: true };
-  const off = { ...DEFAULT_OPTIONS.experimental };
   const harness = await createHarness(undefined, {
-    url: "https://docs.google.com/document/d/example/edit",
+    url: "https://docs.google.com/document/d/example/edit", options: { googleDocs: false },
   });
   const { ownerDocument: document } = harness.popup;
   const window = document.defaultView;
@@ -1013,13 +1010,13 @@ async function googleDocsCase() {
   document.caretRangeFromPoint = () => null;
   const imposters = () => [...group.querySelectorAll("text")];
   const scan = (x, y) => harness.driver.resolveCandidate(x, y);
-  const flag = (experimental) => harness.emitOptions({ lookupMode: "hover", scanLength: 9, experimental });
+  const setting = googleDocs => harness.emitOptions({ lookupMode: "hover", scanLength: 9, googleDocs });
 
-  // Default: the flag is off, so Docs behaves as before and nothing is injected.
+  // With the setting off, Docs behaves as before and nothing is injected.
   const flagOff = scan(185, 30);
   const nothingInjected = probeStyle() === undefined && imposters().length === 0 && probed === 0;
 
-  flag(on);
+  setting(true);
   const candidate = scan(185, 30); // Over 散, the ninth character.
   const first = candidate?.scanEntries?.[0];
   const imposter = imposters()[0];
@@ -1047,13 +1044,13 @@ async function googleDocsCase() {
   const request = harness.take("hd_lookup");
   const lookedUp = request?.request.text === "散歩する。";
 
-  flag(off);
+  setting(false);
   const flagOffAgain = scan(185, 30);
   const released = imposters().length === 0 && probeStyle() === undefined;
   harness.close();
 
-  // The same tile on another host is canvas as before, flag or no flag.
-  const elsewhere = await createHarness(undefined, { options: { experimental: on } });
+  // The same tile on another host is canvas as before, setting or no setting.
+  const elsewhere = await createHarness(undefined, { options: { googleDocs: true } });
   const elsewhereDocument = elsewhere.popup.ownerDocument;
   const built = buildDocsTile(elsewhereDocument, [run]);
   elsewhereDocument.elementFromPoint = () => built.rects[0];
@@ -1063,11 +1060,11 @@ async function googleDocsCase() {
   elsewhere.close();
 
   return {
-    "Google Docs annotation rects scan through an SVG imposter while the flag is on":
+    "Google Docs annotation rects scan through an SVG imposter while the setting is on":
       resolved && shared && replaced && nothingElse && lookedUp
       || { candidate: candidate && { query: candidate.query, sentence: candidate.sentence, matchOffset: candidate.matchOffset },
         resolved, shared, replaced, nothingElse, lookedUp, probed },
-    "the Docs path is inert while its flag is off and on other hosts":
+    "the Docs path is inert while its setting is off and on other hosts":
       flagOff === null && nothingInjected && flagOffAgain === null && released && otherHost
       || { flagOff, nothingInjected, flagOffAgain, released, otherHost },
   };
@@ -1553,9 +1550,9 @@ async function popupWheelCase() {
     const window = harness.popup.ownerDocument.defaultView;
     let pageWheels = 0;
     window.document.body.addEventListener("wheel", () => { pageWheels += 1; });
-    const wheel = () => {
-      const event = new window.WheelEvent("wheel", { deltaY: 40, bubbles: true, cancelable: true, composed: true });
-      harness.popup.dispatchEvent(event);
+    const wheel = (target = harness.popup, init = {}) => {
+      const event = new window.WheelEvent("wheel", { deltaY: 40, bubbles: true, cancelable: true, composed: true, ...init });
+      target.dispatchEvent(event);
       return event.defaultPrevented;
     };
     const unscrollableHeld = wheel();
@@ -1564,9 +1561,24 @@ async function popupWheelCase() {
     const scrollableNative = !wheel();
     Object.defineProperty(harness.popup, "scrollTop", { value: 400 });
     const edgeHeld = wheel();
+    const header = window.document.createElement("header");
+    harness.popup.append(header);
+    const scroll = harness.scrollElement();
+    Object.defineProperty(scroll, "clientHeight", { value: 100 });
+    scroll.scrollTop = 0;
+    const headerHeld = wheel(header) && scroll.scrollTop === 40;
+    const lines = wheel(header, { deltaY: 2, deltaMode: 1 }) && scroll.scrollTop === 72;
+    const pages = wheel(header, { deltaY: 1, deltaMode: 2 }) && scroll.scrollTop === 172;
+    const zoom = !wheel(header, { ctrlKey: true }) && scroll.scrollTop === 172;
+    const nested = window.document.createElement("div");
+    nested.style.overflowY = "auto";
+    Object.defineProperties(nested, { scrollHeight: { value: 500 }, clientHeight: { value: 100 } });
+    header.append(nested);
+    const native = !wheel(nested) && scroll.scrollTop === 172;
     return {
       "popup wheel never reaches the page and cannot chain past a pane with no room left":
-        pageWheels === 0 && unscrollableHeld && scrollableNative && edgeHeld,
+        pageWheels === 0 && unscrollableHeld && scrollableNative && edgeHeld
+          && headerHeld && lines && pages && zoom && native,
     };
   } finally {
     harness.close();
@@ -1849,8 +1861,13 @@ async function definitionTextLookupCase() {
       offset: 0,
     });
     const linkBoundary = hover.driver.resolveDefinitionCandidate(120, 80)?.query === "食";
-    // Past a line's end the caret still snaps into it; the glyph is not there.
-    const besideGlyph = hover.driver.resolveDefinitionCandidate(300, 80) === null;
+    // Past a line's end or between lines the caret still lands on the text
+    // beside the pointer, whose glyph is elsewhere: that text is not looked up.
+    const { Range } = hover.popup.ownerDocument.defaultView;
+    const glyphBoxes = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = () => [{ left: 0, top: 0, right: 16, bottom: 16 }];
+    const besideGlyph = hover.driver.resolveDefinitionCandidate(120, 80) === null;
+    Range.prototype.getClientRects = glyphBoxes;
 
     async function definitionLookup(onlyScanJapaneseText, text) {
       const language = await createHarness(
@@ -1965,6 +1982,7 @@ async function definitionTextLookupCase() {
           firstResult || firstDetails,
         "definition text inherits Japanese gating, depth limits and stationary activation":
           focusedActivationDisclosure && gated && stationary?.request.text.startsWith("食用語"),
+        "definition text beside the pointer, past a line's end or between lines, is not looked up": besideGlyph,
         ...await definitionTriggerCases(),
       };
     } finally {

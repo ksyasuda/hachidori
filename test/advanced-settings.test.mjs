@@ -16,7 +16,7 @@ const withoutModules = source => source.replace(/^import(?:[^;]+);\s*/gmu, "").r
 const plain = value => JSON.parse(JSON.stringify(value));
 
 // Settings as a user opens it: navigation attached, then stored options adopted.
-function fixture(t, { hash = "#advanced", stored = {}, overlayMode = false } = {}) {
+function fixture(t, { hash = "#advanced", stored = {}, overlayMode = false, version = "0.5.2" } = {}) {
   const dom = new JSDOM(extension("settings.html"), { runScripts: "outside-only", url: `https://settings.example/${hash}` });
   t.after(() => dom.window.close());
   const { window } = dom;
@@ -28,7 +28,7 @@ function fixture(t, { hash = "#advanced", stored = {}, overlayMode = false } = {
   };
   window.MINING_CAPABILITIES = { screenshot: !overlayMode, browserSpeech: !overlayMode };
   window.chrome = {
-    runtime: { sendMessage: () => Promise.resolve({ ok: true, state: "stopped" }) },
+    runtime: { getManifest: () => ({ version }), sendMessage: () => Promise.resolve({ ok: true, state: "stopped" }) },
     storage: { onChanged: { addListener() {} }, local: { get: () => Promise.resolve({}) } },
   };
   window.eval(extension("reader-options.js"));
@@ -44,15 +44,19 @@ function fixture(t, { hash = "#advanced", stored = {}, overlayMode = false } = {
     ["activation-settings.js", ["createActivationSettings"]],
     ["dictionary-progress.js", ["formatBytes"]],
     ["memory-settings.js", ["createMemorySettings"]],
+    ["word-highlight-note-types.js", ["createWordHighlightNoteTypes"]],
     ["dictionary-name-drafts.js", ["createDictionaryNameDrafts"]],
     ["dictionary-groups.js", ["createDictionaryGroupController"]],
     ["error-text.js", ["describeErrorOrJson"]],
+    ["user-script-settings.js", ["createUserScriptSettings"]],
+    ["script-store.js", ["createScriptStore"]],
   ]) {
     window.eval(`{ ${withoutModules(extension(file))}\nObject.assign(globalThis, {${exports.join(",")}}); }`);
   }
   const source = withoutModules(SETTINGS_PAGE_MODULES.map(extension).join("\n"));
   assert.ok(source.endsWith("await start();\n"));
   window.eval(source.replace(/await start\(\);\s*$/u, `
+    renderInstalledVersion();
     configureBrowserUi();
     renderMiningCapabilityHelp();
     attachSettingsNavigation();
@@ -66,6 +70,17 @@ function fixture(t, { hash = "#advanced", stored = {}, overlayMode = false } = {
   const visible = () => [...window.document.querySelectorAll("main > section")].filter(node => !node.hidden).map(node => node.id);
   return { window, el, visible };
 }
+
+test("Advanced shows the installed manifest version in browser and overlay Settings", t => {
+  for (const overlayMode of [false, true]) {
+    for (const version of ["0.5.2", "1.2.3.4"]) {
+      const { el, visible } = fixture(t, { overlayMode, version });
+      assert.deepEqual(visible(), ["advanced"]);
+      assert.equal(el("installed-version").textContent, `Hachidori ${version}`);
+      assert.ok(el("advanced").contains(el("installed-version")));
+    }
+  }
+});
 
 test("Advanced keeps dictionary experiments and discards removed media settings", async t => {
   const { window, el, visible } = fixture(t, {
@@ -81,6 +96,35 @@ test("Advanced keeps dictionary experiments and discards removed media settings"
   window.dispatchEvent(new window.Event("hashchange"));
   assert.deepEqual(visible(), ["advanced"]);
   assert.equal(el("experimental-empty").hidden, true);
+});
+
+test("the Script Store is part of Advanced → User scripts, with no switch or tab, and installs show in Your scripts at once", async t => {
+  const { window, el, visible } = fixture(t, { hash: "#user-scripts", stored: { experimental: { scriptStore: true } } });
+  assert.equal(el("script-store"), null, "no section of its own");
+  assert.equal(el("advanced-navigation").querySelector('a[href="#script-store"]'), null);
+  assert.equal(el("settings-section").querySelector('option[value="script-store"]'), null);
+  assert.equal(el("opt-experimental-scriptStore"), null);
+  assert.equal(Object.hasOwn(window.readOptions().experimental, "scriptStore"), false);
+  assert.deepEqual(visible(), ["user-scripts"]);
+  assert.ok(el("user-scripts").contains(el("script-store-settings")));
+  el("settings-search").value = "script store";
+  el("settings-search").dispatchEvent(new window.Event("input"));
+  assert.ok([...el("settings-search-matches").querySelectorAll("strong")].some(node => node.textContent === "User scripts"));
+  // Install from the store below; Your scripts above lists it straight away,
+  // and deleting it there offers Install again.
+  window.fetch = async () => ({ ok: true, status: 200, json: async () => ({ schema: 1, scripts: [{ slug: "texthooker",
+    name: "Texthooker", description: "A texthooker.", author: "bee-san", version: "1.0.0", license: "GPL-3.0-or-later",
+    javascript: "1;", css: "" }] }) });
+  el("script-store-check").click();
+  for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setTimeout(resolve, 0));
+  el("script-store-list").querySelector('[data-action="install"]').click();
+  const names = () => [...el("user-script-list").querySelectorAll(".user-script-name")].map(node => node.textContent);
+  assert.deepEqual(names(), ["Texthooker"]);
+  assert.equal(el("user-script-empty").hidden, true);
+  el("user-script-list").querySelector('[data-action="delete"]').click();
+  el("user-script-list").querySelector('[data-action="confirm"]').click();
+  assert.deepEqual(names(), []);
+  assert.equal(el("script-store-list").querySelector('[data-action="install"]').textContent, "Install");
 });
 
 test("the import picker takes Yomitan ZIPs and MDX dictionaries without a switch", t => {
@@ -137,6 +181,28 @@ test("turning Word highlighting off keeps its Reading tab and saved presentation
   assert.deepEqual(plain(window.readPending()), { wordHighlightEnabled: false });
   assert.equal(window.readOptions().wordHighlightKnown, true);
   assert.equal(window.readOptions().wordHighlightStyle, "color");
+});
+
+test("Google Docs is a Reading option, on by default, that uses the existing options save", t => {
+  const { window, el } = fixture(t);
+  const input = el("opt-google-docs");
+  assert.equal(input.closest("section").id, "lookup");
+  assert.equal(input.checked, true);
+  assert.equal(el("opt-experimental-googleDocs"), null);
+  input.click();
+  assert.deepEqual(plain(window.readPending()), { googleDocs: false });
+});
+
+test("YouTube mining is an Anki option, on by default, beside the video mining media it shares", t => {
+  const { window, el } = fixture(t);
+  const input = el("opt-youtube-mining");
+  assert.equal(input.closest("section").id, "anki");
+  assert.equal(input.closest("fieldset"), el("opt-video-audio-format").closest("fieldset"));
+  assert.equal(el("video-mining-settings").hidden, false);
+  assert.equal(input.checked, true);
+  assert.equal(el("opt-experimental-youtubeMining"), null);
+  input.click();
+  assert.deepEqual(plain(window.readPending()), { youtubeMining: false });
 });
 
 test("Smaller Anki cards is an Anki option that uses the existing options save", t => {

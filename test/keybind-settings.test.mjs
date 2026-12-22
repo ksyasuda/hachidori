@@ -67,7 +67,7 @@ function fixture(t, { browserShortcutsAvailable = true } = {}) {
   let writes = 0;
   const browser = { opened: 0, reads: 0, commands: [
     { name: "_execute_action", description: "", shortcut: "" },
-    { name: "toggleTextScanning", description: "Turn Japanese lookups on or off", shortcut: "Alt+Del" },
+    { name: "toggleTextScanning", description: "Turn lookups on or off", shortcut: "Alt+Del" },
     { name: "openSettingsPage", description: "Open Hachidori settings", shortcut: "" },
   ] };
   const controller = createKeybindSettingsController({ document, readKeybinds: () => keybinds,
@@ -137,6 +137,10 @@ test("keybind rows capture Yomitan-style key combinations and edit actions, argu
   assert.equal(f.control(8, "input").value, "Alt + WheelDown");
   assert.equal(f.wheel(8, { deltaY: -100, ctrlKey: true }), true);
   assert.deepEqual([f.keybinds[8].key, ...f.keybinds[8].modifiers], ["WheelUp", "ctrl"]);
+  assert.equal(f.wheel(8, { deltaX: 100, shiftKey: true }), true, "Chromium redirects Shift+wheel horizontally");
+  assert.deepEqual([f.keybinds[8].key, ...f.keybinds[8].modifiers], ["WheelDown", "shift"]);
+  assert.equal(f.wheel(8, { deltaX: -100, shiftKey: true }), true);
+  assert.deepEqual([f.keybinds[8].key, ...f.keybinds[8].modifiers], ["WheelUp", "shift"]);
   f.press(8, { key: "e", code: "KeyE", altKey: true });
   assert.deepEqual([f.keybinds[8].key, ...f.keybinds[8].modifiers], ["KeyE", "alt"], "a key press replaces a wheel step");
   f.control(8, "input").blur();
@@ -200,7 +204,7 @@ test("browser shortcuts list Chrome's commands, link to its shortcut page and re
   const f = fixture(t);
   const listed = () => [...f.document.querySelectorAll("#browser-shortcut-list li")].map(item => item.textContent);
   await new Promise(resolveDone => setImmediate(resolveDone));
-  assert.deepEqual(listed(), ["Open the Hachidori toolbarNot set", "Turn Japanese lookups on or offAlt+Del",
+  assert.deepEqual(listed(), ["Open the Hachidori toolbarNot set", "Turn lookups on or offAlt+Del",
     "Open Hachidori settingsNot set"]);
   f.document.getElementById("browser-shortcuts-open").click();
   assert.equal(f.browser.opened, 1);

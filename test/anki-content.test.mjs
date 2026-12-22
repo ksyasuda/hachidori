@@ -15,6 +15,12 @@ async function until(predicate) {
   for (let n = 0; n < 100 && !predicate(); n++) await tick();
   assert.ok(predicate(), "mining controller did not reach the expected state");
 }
+// An Add that would lose media to Chrome's missing capture grant writes nothing.
+async function heldBack(item) {
+  item.add.click();
+  await until(() => !item.add.disabled
+    && item.output.textContent.startsWith("Could not add: Chrome has not let Hachidori record this tab yet."));
+}
 function handlesAnkiView(send) {
   send.handlesAnkiView = true;
   return send;
@@ -61,7 +67,7 @@ function assertChecking(item) {
     action: "add",
   });
 }
-function fixture(t, send, capture = send, wait, conceal, recordNetflixLine) {
+function fixture(t, send, capture = send, wait, conceal, recordNetflixLine, recordYouTubeLine, videoScreenshot) {
   const dom = new JSDOM("<!doctype html><body><section></section></body>");
   t.after(() => dom.window.close());
   const popup = dom.window.document.querySelector("section");
@@ -71,7 +77,8 @@ function fixture(t, send, capture = send, wait, conceal, recordNetflixLine) {
     : send(type, fields);
   const controllerSend = send.handlesBatches === true ? viewOrSend : answerBatches(viewOrSend);
   const controller = globalThis.HDAnki.createAnkiController({ send: controllerSend, capture, onChange() {},
-    ...(wait ? { wait } : {}), ...(conceal ? { conceal } : {}), ...(recordNetflixLine ? { recordNetflixLine } : {}) });
+    ...(wait ? { wait } : {}), ...(conceal ? { conceal } : {}), ...(recordNetflixLine ? { recordNetflixLine } : {}),
+    ...(recordYouTubeLine ? { recordYouTubeLine } : {}), ...(videoScreenshot ? { videoScreenshot } : {}) });
   const context = { owner, popup, request, isCurrent: () => true,
     getRequest: result => ({ term: result.term }) };
   const items = ["猫", "犬", "鳥"].map(expression => {
@@ -779,6 +786,36 @@ test("built-in and custom Anki buttons keep independent Template status, preflig
     .map(call => call.fields.request.templateId), ["sentence", "default"]);
 });
 
+// Issue #790: the kanji view's built-in button mines with the Template marked
+// for kanji, and word results keep the first Template.
+test("the kanji view's built-in Anki button mines with the kanji Template", async t => {
+  const calls = [];
+  const f = fixture(t, handlesBatches(async (type, fields = {}) => {
+    calls.push({ type, fields: structuredClone(fields) });
+    if (type === "hd_anki_status") return { available: true, configKey: "current" };
+    if (type === "hd_anki_preflight_batch") return { replies: fields.requests.map(() => ({ state: "addable", canAdd: true })) };
+    if (type === "hd_anki_submit") return { state: "added", noteId: 1, warnings: [] };
+    throw new Error(`Unexpected ${type}`);
+  }));
+  const base = globalThis.HDReaderOptions.DEFAULT_ANKI_TEMPLATE;
+  f.controller.update(globalThis.HDReaderOptions.normaliseOptions({
+    anki: { url: "http://127.0.0.1:8765", apiKey: "", templates: [
+      { ...base, id: "default", name: "Word", model: "Basic" },
+      { ...base, id: "kanji", name: "Kanji", model: "Kanji", deck: "Kanji", kanji: true },
+    ] },
+  }));
+  f.controller.bind([f.items[0]], { ...f.context, request: { kind: "kanji" } });
+  await until(() => f.items[0].add?.dataset.state === "ready");
+  f.items[0].add.click();
+  await until(() => f.items[0].add.dataset.state === "success");
+  f.controller.bind([f.items[1]], { ...f.context, owner: {}, request: { kind: "term" } });
+  await until(() => f.items[1].add?.dataset.state === "ready");
+  f.items[1].add.click();
+  await until(() => f.items[1].add.dataset.state === "success");
+  assert.deepEqual(calls.filter(call => call.type === "hd_anki_submit")
+    .map(call => call.fields.request.templateId), ["kanji", "default"]);
+});
+
 // Issue #488: the Default renderer shows one result's actions in the shared
 // lookup toolbar and names that result as the owner of its custom buttons.
 test("custom Anki buttons in a shared toolbar mine the item a renderer names as their owner", async t => {
@@ -892,16 +929,20 @@ test("a submission Anki answers as a duplicate or invalid releases its screensho
 });
 
 test("a Netflix note records its line concealed after the screenshot, and a missing line is a warning, never a failure", async t => {
-  const calls = [], concealed = [], recordings = [];
+  const calls = [], concealed = [], recordings = [], screenshots = [];
   let decision = { state: "addable", canAdd: true, screenshot: true, sentenceAudio: true };
   let recorded = async () => ({ audio: { token: "line-a", filename: "hachidori-sentence-audio-a.wav" }, gif: null });
   let netflix = { cue: { movieId: "81000001", startMs: 1000, endMs: 3500 } };
   let submittedRequest = null;
-  const f = fixture(t, async (type, { request } = {}) => {
+  const crop = { left: 0, top: 0.125, width: 1, height: 0.75, aspect: 4 / 3 };
+  const f = fixture(t, async (type, fields = {}) => {
     calls.push(type);
     if (type === "hd_anki_status") return { available: true, configKey: "current" };
-    if (type === "hd_anki_screenshot") return { token: "shot-a", filename: "hachidori-screenshot-a.jpg" };
-    if (type === "hd_anki_submit") { submittedRequest = request; return { state: "added", noteId: 12, warnings: [] }; }
+    if (type === "hd_anki_screenshot") {
+      screenshots.push(fields);
+      return { token: "shot-a", filename: "hachidori-screenshot-a.jpg" };
+    }
+    if (type === "hd_anki_submit") { submittedRequest = fields.request; return { state: "added", noteId: 12, warnings: [] }; }
     return decision;
   }, undefined, undefined, async during => {
     concealed.push("hidden");
@@ -912,6 +953,13 @@ test("a Netflix note records its line concealed after the screenshot, and a miss
     // The page conceals the reader with the function it is given, around tab capture.
     recordings.push([cue, templateId, calls.at(-1)]);
     return conceal(() => recorded());
+  }, undefined, async capture => {
+    // The page hides what Netflix draws over the video around the reader's
+    // own concealment, and says where the video's picture is.
+    concealed.push("video only");
+    const taken = await capture(crop);
+    concealed.push("video shown");
+    return taken;
   });
   f.context.getRequest = result => ({ term: result.term, netflix });
   f.controller.update(configured);
@@ -924,19 +972,22 @@ test("a Netflix note records its line concealed after the screenshot, and a miss
   };
 
   assert.equal(await mine(0), "Added note 12.");
-  // The picture first, then the line, each with the reader hidden, then the write.
+  // The picture first, then the line, each with the reader hidden, then the
+  // write. The picture is of the video alone, cropped to where it is.
   assert.deepEqual(recordings, [[netflix.cue, "default", "hd_anki_screenshot"]]);
-  assert.deepEqual(concealed, ["hidden", "restored", "hidden", "restored"]);
+  assert.deepEqual(concealed, ["video only", "hidden", "restored", "video shown", "hidden", "restored"]);
+  assert.deepEqual(screenshots, [{ templateId: "default", crop }]);
   assert.deepEqual(calls.filter(type => ["hd_anki_screenshot", "hd_anki_submit"].includes(type)),
     ["hd_anki_screenshot", "hd_anki_submit"]);
   assert.deepEqual(submittedRequest.sentenceAudio, { token: "line-a", filename: "hachidori-sentence-audio-a.wav" });
   assert.equal(submittedRequest.captureUnavailable, undefined);
 
-  // Chrome's missing capture grant explains the one-time invocation.
+  // Without Chrome's capture grant the note is not added: its screenshot is
+  // released and the popup asks for the toolbar click.
   recorded = async () => ({ unavailable: "grant" });
-  assert.match(await mine(1), /^Added note 12\. Sentence audio: Chrome has not let Hachidori record this tab yet\. Click Hachidori's toolbar button once/u);
-  assert.deepEqual(submittedRequest.captureUnavailable, ["sentence-audio"]);
-  assert.equal(submittedRequest.sentenceAudio, undefined);
+  await heldBack(f.items[1]);
+  assert.equal(calls.filter(type => type === "hd_anki_submit").length, 1);
+  assert.ok(calls.includes("hd_anki_screenshot_discard"));
 
   // A line with no cue says why and records nothing.
   netflix = { unavailable: "no-match" };
@@ -1067,12 +1118,9 @@ test("a note whose only Netflix field is {gif} says why it got the screenshot in
     return f.items[index].output.textContent;
   };
 
-  // Without a grant the warning still explains the one-time click.
-  assert.equal(await mine(0), "Added note 31. GIF: Chrome has not let Hachidori record this tab yet. Click Hachidori's "
-    + "toolbar button once on this tab, or add notes with the “Add the current popup entry to Anki” shortcut from "
-    + "chrome://extensions/shortcuts; later notes in this tab will record the line.");
-  assert.deepEqual(submittedRequest.captureUnavailable, ["gif"]);
-  assert.deepEqual(submittedRequest.screenshot, { token: "shot-a", filename: "hachidori-screenshot-a.jpg" });
+  // Without a grant the note waits for the toolbar click.
+  await heldBack(f.items[0]);
+  assert.equal(submittedRequest, null);
 
   // A recorded GIF is submitted with no warning and no audio.
   recorded = async () => ({ audio: null, gif: { token: "gif-b", filename: "hachidori-gif-b.gif" } });
@@ -1097,15 +1145,145 @@ test("sentence audio the page cut from what was heard goes in beside a GIF that 
     if (type === "hd_anki_submit") { submittedRequest = request; return { state: "added", noteId: 41, warnings: [] }; }
     return { state: "addable", canAdd: true, screenshot: true, sentenceAudio: true, gif: true };
   }, undefined, undefined, during => during(), async () => ({ audio: { token: "line-a", filename: "a.wav" },
-    gif: { unavailable: "grant" } }));
+    gif: { unavailable: "no-gif" } }));
   f.context.getRequest = result => ({ term: result.term, netflix: { cue: { movieId: "81000001", startMs: 1000, endMs: 3500 } } });
   f.controller.update(configured);
   f.controller.bind(f.items, f.context);
   await until(() => f.items[0].add && f.items[0].add.dataset.state !== "checking" && !f.items[0].add.disabled);
   f.items[0].add.click();
   await until(() => f.items[0].add.dataset.state === "success");
-  assert.match(f.items[0].output.textContent, /^Added note 41\. GIF: Chrome has not let Hachidori record this tab yet\./u);
+  assert.match(f.items[0].output.textContent, /^Added note 41\. GIF: no GIF could be made of the line\./u);
   assert.deepEqual(submittedRequest.captureUnavailable, ["gif"]);
   assert.deepEqual(submittedRequest.sentenceAudio, { token: "line-a", filename: "a.wav" });
   assert.equal(submittedRequest.gif, undefined);
+});
+
+test("a YouTube note records its line through YouTube's recorder, and its warnings name YouTube", async t => {
+  const recordings = [];
+  const screenshots = [];
+  let decision = { state: "addable", canAdd: true, sentenceAudio: true, screenshot: true };
+  let youtube = { cue: { movieId: "Ab3dEf6hI9k", startMs: 2000, endMs: 4200 } };
+  let submittedRequest = null;
+  const f = fixture(t, async (type, fields = {}) => {
+    if (type === "hd_anki_status") return { available: true, configKey: "current" };
+    if (type === "hd_anki_submit") { submittedRequest = fields.request; return { state: "added", noteId: 9, warnings: [] }; }
+    if (type === "hd_anki_screenshot") {
+      screenshots.push(fields);
+      return { token: "shot-y", filename: "hachidori-screenshot-y.jpg" };
+    }
+    return decision;
+  }, undefined, undefined, undefined, async () => { throw new Error("a YouTube line is not Netflix's"); },
+  async (cue, templateId, wanted) => {
+    recordings.push([cue, templateId, wanted.audio, wanted.gif, typeof wanted.conceal]);
+    return { audio: { token: "line-y", filename: "hachidori-sentence-audio-y.wav" } };
+  });
+  f.context.getRequest = result => ({ term: result.term, youtube });
+  f.controller.update(configured);
+  f.controller.bind(f.items, f.context);
+  const mine = async index => {
+    await until(() => f.items[index].add && f.items[index].add.dataset.state !== "checking" && !f.items[index].add.disabled);
+    f.items[index].add.click();
+    await until(() => f.items[index].add.dataset.state === "success");
+    return f.items[index].output.textContent;
+  };
+  assert.equal(await mine(0), "Added note 9.");
+  assert.deepEqual(recordings, [[youtube.cue, "default", true, false, "function"]]);
+  // A caption's note asks for the video's frame; a word from the page around the player does not.
+  assert.deepEqual(screenshots, [{ templateId: "default", videoFrame: true }]);
+  assert.deepEqual(submittedRequest.sentenceAudio, { token: "line-y", filename: "hachidori-sentence-audio-y.wav" });
+  youtube = { unavailable: "live" };
+  f.controller.refresh(f.context.owner);
+  assert.equal(await mine(1), "Added note 9. Sentence audio: live streams are not supported.");
+  assert.deepEqual(submittedRequest.captureUnavailable, ["sentence-audio"]);
+  decision = { state: "addable", canAdd: true, youtubeLinked: true };
+  f.controller.refresh(f.context.owner);
+  assert.equal(await mine(2),
+    "Added note 9. YouTube mining: this browser is linked to another Hachidori, so YouTube lines are not recorded.");
+  assert.equal(recordings.length, 1);
+
+  // A word from the page around the player is no caption: its screenshot is the page's.
+  const pageWord = [];
+  const g = fixture(t, async (type, fields = {}) => {
+    if (type === "hd_anki_status") return { available: true, configKey: "current" };
+    if (type === "hd_anki_submit") return { state: "added", noteId: 10, warnings: [] };
+    if (type === "hd_anki_screenshot") {
+      pageWord.push(fields);
+      return { token: "shot-p", filename: "hachidori-screenshot-p.jpg" };
+    }
+    return { state: "addable", canAdd: true, screenshot: true };
+  });
+  g.controller.update(configured);
+  g.controller.bind(g.items, g.context);
+  await until(() => g.items[0].add && g.items[0].add.dataset.state !== "checking" && !g.items[0].add.disabled);
+  g.items[0].add.click();
+  await until(() => g.items[0].add.dataset.state === "success");
+  assert.deepEqual(pageWord, [{ templateId: "default" }]);
+});
+
+// #555, #765: View notes opens an entry's notes beside Overwrite and Add
+// duplicate, not only when the Anki button itself has turned into View.
+test("viewNotes opens the notes an entry found beside Overwrite, and reports entries without notes", async t => {
+  const calls = [];
+  const f = fixture(t, async (type, fields = {}) => {
+    calls.push({ type, fields: structuredClone(fields) });
+    if (type === "hd_anki_status") return { available: true, configKey: "current" };
+    if (type === "hd_anki_preflight") {
+      return fields.request.term.expression === "猫"
+        ? { state: "duplicate", canAdd: true, action: "overwrite", noteIds: [41, 42], configKey: "current" }
+        : { state: "addable", canAdd: true, configKey: "current" };
+    }
+    if (type === "hd_anki_browse") return { opened: true, noteIds: fields.request.noteIds };
+    throw new Error(`Unexpected ${type}`);
+  });
+  f.controller.update(configured);
+  f.controller.bind(f.items, f.context);
+  await until(() => f.items[0].add?.dataset.state === "overwrite" && f.items[1].add?.dataset.state === "ready");
+  assert.equal(f.items[0].add.dataset.action, "add", "the Anki button still overwrites");
+  assert.equal(f.controller.canViewNotes(f.context.owner, f.items[0]), true);
+  assert.equal(f.controller.canViewNotes(f.context.owner, f.items[1]), false);
+  assert.equal(f.controller.viewNotes(f.context.owner, f.items[1]), false);
+  assert.equal(f.controller.viewNotes(f.context.owner, f.items[0]), true);
+  await until(() => calls.some(call => call.type === "hd_anki_browse"));
+  assert.deepEqual(calls.find(call => call.type === "hd_anki_browse").fields.request,
+    { noteIds: [41, 42], expression: "猫", configKey: "current", templateId: "default" });
+  assert.equal(calls.filter(call => call.type === "hd_anki_submit").length, 0);
+  assert.equal(f.controller.canViewNotes({}, f.items[0]), false, "another popup's entry is not this one's");
+});
+
+// #770: an Anki button with marker substitutions names itself beside its
+// Template in every request, so the worker reads them from its own settings.
+test("a custom Anki button with marker substitutions sends its button id and checks apart from its Template", async t => {
+  const calls = [];
+  const key = value => (value?.buttonId ? "key-kana" : "key-plain");
+  const f = fixture(t, handlesBatches(handlesAnkiView(async (type, fields = {}) => {
+    calls.push({ type, fields: structuredClone(fields) });
+    if (type === "hd_anki_view") return { state: "unknown", canAdd: false, noteIds: [], configKey: key(fields.request), cached: false };
+    if (type === "hd_anki_status") return { available: true, configKey: key(fields) };
+    if (type === "hd_anki_preflight_batch") return { replies: fields.requests.map(() => ({ state: "addable", canAdd: true })) };
+    if (type === "hd_anki_submit") return { state: "added", noteId: 9, warnings: [] };
+    throw new Error(`Unexpected ${type}`);
+  })));
+  const document = f.items[0].actions.ownerDocument;
+  const custom = document.createElement("button");
+  custom.type = "button";
+  custom.className = "gsm-hoshidicts-custom-anki-button gsm-hoshidicts-text-action-button";
+  custom.dataset.customButtonId = "kana";
+  custom.dataset.customButtonLabel = "Mine as kana";
+  f.items[0].actions.append(custom);
+  f.controller.update(globalThis.HDReaderOptions.normaliseOptions({ ...configured,
+    customButtons: [{ id: "kana", type: "anki", label: "Mine as kana", templateId: "default",
+      markers: { expression: "reading" } }] }));
+  f.controller.bind([f.items[0]], f.context);
+  await until(() => f.items[0].add?.dataset.state === "ready" && custom.dataset.state === "ready");
+  assert.deepEqual(calls.filter(call => call.type === "hd_anki_view").map(call => call.fields.request.buttonId),
+    [undefined, "kana"]);
+  assert.deepEqual(calls.filter(call => call.type === "hd_anki_status").map(call => call.fields),
+    [{ templateId: "default" }, { templateId: "default", buttonId: "kana" }]);
+  const batches = calls.filter(call => call.type === "hd_anki_preflight_batch")
+    .map(call => call.fields.requests.map(request => [request.templateId, request.buttonId, request.configKey]));
+  assert.deepEqual(batches, [[["default", undefined, "key-plain"]], [["default", "kana", "key-kana"]]]);
+  custom.click();
+  await until(() => custom.dataset.state === "success");
+  const submitted = calls.find(call => call.type === "hd_anki_submit").fields.request;
+  assert.deepEqual([submitted.templateId, submitted.buttonId, submitted.configKey], ["default", "kana", "key-kana"]);
 });

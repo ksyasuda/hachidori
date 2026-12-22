@@ -32,6 +32,10 @@ async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "t
     },
   );
   const { window } = dom;
+  // jsdom lays nothing out. A text range's box covers the whole page unless a
+  // test stubs its own, so the glyph at the caret a test stubs is under the
+  // pointer, as lookups require (glyphContainsPoint).
+  window.Range.prototype.getClientRects = () => [{ left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity }];
   const popupEvents = [];
   window.addEventListener("hachidori-popup-shown", () => popupEvents.push("shown"));
   window.addEventListener("hachidori-popup-hidden", () => popupEvents.push("hidden"));
@@ -141,6 +145,7 @@ async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "t
       setLookupStats(element, payload, pending = false) { record.lookupStatistics = payload; element.hidden = !payload && !pending; },
       setToolbarPosition(value) { callbacks.popup.dataset.toolbarPosition = value; },
     };
+    record.scrollElement = view.scrollElement;
     popupRecords.set(callbacks.popup, record);
     return view;
   }
@@ -247,6 +252,7 @@ async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "t
     },
     popupAt(depth = 0) { return levels[depth]?.popup; },
     hideTimerPending() { return hideTimer !== null; },
+    readerOption(key) { return options[key]; },
     cursorExitTimerPending() { return cursorExitTimer !== null; },
     setOverlayMode(value) { overlayMode = value === true; },
     selectionDragging() { return selectionDragActive; },
@@ -441,6 +447,8 @@ async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "t
     },
     emitOptions,
     emitState,
+    // Any other stored key's change, such as the language selection.
+    emitChanges(changes) { storageListener?.(changes, "local"); },
     runtimeMessage(message) { for (const listener of runtimeListeners) listener(message, {}, () => {}); },
     entryFocus: (depth = 0) => popupRecord(depth).entryFocus,
     emitLookupStats(descriptor, row) { storageListener?.({ lookupStats: { newValue: descriptor },
@@ -470,6 +478,7 @@ async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "t
     pending,
     popup,
     popupEvents,
+    scrollElement: (depth = 0) => popupRecord(depth).scrollElement,
     get rootRequests() { return rootRequests; },
     window,
     render: (depth = 0) => popupRecord(depth)?.renders.at(-1),

@@ -171,7 +171,7 @@ see [benchmark/README.md](../benchmark/README.md).
 | file | what it proves |
 | --- | --- |
 | `activation-settings` | Reading → Activation key or button: No key first, mouse buttons above keys; **Press to set** records middle/Back/Forward without their native actions, records keys by name, refuses primary/secondary buttons and unlisted keys, ignores repeats, cancels on Escape. |
-| `advanced-settings` | Advanced keeps dictionary experiments; Word highlighting is always available in Reading and search, starts off and keeps its presentation when disabled; Smaller Anki cards is an optional Anki control. |
+| `advanced-settings` | Advanced keeps dictionary experiments; Word highlighting is always available in Reading and search, starts off and keeps its presentation when disabled; Smaller Anki cards is an optional Anki control; the Script Store is part of User scripts with no switch, tab or section, and a package installed from it shows in Your scripts at once and goes back to Install when deleted there. |
 | `anki-addon` | The pinned GitHub add-on URL, binary preservation, HTTP and network errors. |
 | `anki-audio`, `anki-offscreen-audio` | First decodable pronunciation exported without playback, exact TTS voice capture, linked TTS planned without host capture. |
 | `anki-client-media` | Linked screenshot and browser-speech WAV bytes are allowlisted against the request; stale and malformed media are refused. |
@@ -183,6 +183,7 @@ see [benchmark/README.md](../benchmark/README.md).
 | `anki-index`, `anki-index-cache`, `anki-index-integration` | The duplicate index: scopes, note types, exact word keys, compact rows, maturity, deck filters, malformed replies; warm hits without Anki, miss repair, 30-minute refreshes, retained snapshots, worker restart, linked-role suspension; word status from rows in memory; the offscreen refresh worker returns compact rows and terminates. Never contacts an Anki collection. |
 | `anki-media` | The media transaction: deduplicated PNG/SVG, deterministic names, valid base64, live inventory confirmation, retries without re-upload; bad media never reaches `addNote`. |
 | `anki-mining`, `anki-worker` | Mining readiness, the worker's preflight and submission, deferred audio, Smaller Anki cards, Netflix `{sentence-audio}`/`{gif}` routing and the held media lifecycle. |
+| `anki-performance` | Normal model-scope mining: one lightweight batched duplicate request, one native Add with screenshot/audio, two requests for embedded media, duplicate races and uncertain writes. Broader scopes and overwrite keep the checked path covered by `anki-mining` and `anki-worker`. |
 | `anki-note-type-compatibility`, `anki-templates`, `anki-setup` | The reviewed Kiku, Lapis and Senren schemas through production preset mapping (order, first field, every mapping and overwrite mode, blanks, markers), drift controls, template mapping and automatic setup's model and deck choice. See [Anki note-type compatibility](../docs/anki-note-type-compatibility.md). |
 | `anki-pitch` | Pitch graph markers, kana mora counting, contours and the hollow-particle case. |
 | `anki-resources` | Media planning is lazy, deduplicated and bound to the committed generation; plain fields load no CSS. |
@@ -199,7 +200,7 @@ see [benchmark/README.md](../benchmark/README.md).
 | `chrome-web-store` | The service-account assertion and its token endpoint. |
 | `custom-button-settings`, `custom-buttons-renderer`, `external-link-host` | Link templates and Anki Template selection, button editing, the overlay host request/result boundary, live editing without replacing cards or drafts. |
 | `custom-dictionary` | The personal dictionary's source and ZIP contract: parsing, comments, ordered duplicates, malformed-line reports, CRLF append, escape round trips, a byte-deterministic multi-bank ZIP (imported through the real WASM engine by the smoke suite). |
-| `custom-javascript` | Custom JavaScript sits beneath Custom CSS with one warning and persists as a Design option; its registration runs `custom-javascript-bridge.js` first, which attaches the reader's closed root and returns it through `host.shadowRoot`. |
+| `custom-javascript` | Advanced → User scripts holds the one warning and Design points to it; `userScripts` is a global option that Custom JavaScript migrates into; the popup's stylesheets are switched-on packages' CSS, then Custom CSS; the registration runs `custom-javascript-bridge.js` first, which attaches the reader's closed root and returns it through `host.shadowRoot`, then one source per switched-on package, each in its own function. |
 | `debug-info`, `debug-log`, `debug-log-languages` | The debug report's contents without reader content; the log's capture, redaction (with profiles, also of the other languages' text, docs/languages.md 8.5), named actions and shown errors, the IndexedDB ring's batches, repeat counts, entry and byte limits across writers, and a reloaded page's report. |
 | `definition-blur-frequency` | Frequency blur options and their inclusive boundaries. |
 | `definition-tag-colors` | Definition tags take Yomitan's colour for their category, each at 4.5:1 for its label in light and dark palettes and 7:1 in High contrast (#604). |
@@ -214,8 +215,8 @@ see [benchmark/README.md](../benchmark/README.md).
 | `experimental-features`, `experimental-settings` | The experimental-features registry and its switches. |
 | `fluent-icons`, `settings-fluent-icons` | The vendored Fluent subset, its provenance and use by controls. |
 | `frequency-presentation` | Yomitan-style frequency values and tags, abbreviations, averages and live controls. |
-| `furigana` | Headword furigana split by KANJIDIC readings: the one split that reads where the kana leave several (#459), and each run of kanji read one kanji at a time where one split reads (#605), with Jitendex kanwa's readings and compounds where KANJIDIC's read none (#641). |
-| `google-docs` | The Google Docs flag and its main-world script. |
+| `furigana` | Headword furigana split by KANJIDIC readings: the one split that reads where the kana leave several (#459), and each run of kanji read one kanji at a time where one split reads (#605), with Jitendex kanwa's readings and compounds where KANJIDIC's read none (#641), and with one block of the run taking the rest of the reading where neither splits it (#789). |
+| `google-docs` | The Google Docs setting and its main-world script. |
 | `issue-template` | The issue template and its validator, with mocked GitHub calls; it never closes real issues. The Issue template workflow also runs it on relevant pull requests and pushes to `main`; that workflow's issue-event job enforces the template on opened, edited and reopened issues. |
 | `kanji-click-settings`, `kanji-group-mining`, `reader-options` | The clicked-kanji chooser and groups, `kanjiEntryResult` against the engine's `LookupResult`, and reader option normalisation. |
 | `keybind-settings` | Yomitan's default keybinds, capture, Alt+wheel rows, the search page's scope and default rows (and a list saved before it gaining them when read), Reset by the row's scope, and Chrome's browser shortcuts list. |
@@ -224,7 +225,9 @@ see [benchmark/README.md](../benchmark/README.md).
 | `local-audio-setup`, `local-file-access`, `startup-practice` | Local audio detection, the file-access prompt and the startup practice step's recovery. |
 | `lookup-stats` | Canonical lookup-count keys and their row updates. |
 | `message-types` | `extension/message-types.js` equals the `hd_*` names written in the code of every extension JavaScript file outside `vendor/`, comments aside: an unlisted or misspelt name fails, as does a listed name nothing uses. It loads the list as a classic script and as an ES module, and checks that blanking comments leaves strings, templates and regular expressions alone. |
-| `netflix`, `netflix-subtitles`, `netflix-page`, `netflix-content`, `netflix-capture`, `netflix-gif`, `netflix-audio`, `netflix-preview` | Experimental Netflix mining without Netflix: the flag, WebVTT/TTML parsing from `test/data/netflix/` (lines written for these tests), the page hooks, the player replay and a line played on without a seek, hover pause, the recorder's clock fit, GIF encoding, and the preview helper. `netflix-audio` drives the line audio with a jsdom video on a scripted timeline and fake Web Audio: a line heard at 1× is cut to within 2 ms of its media time, the silence between a pause and its event is not heard, a line paused and played on mid-block joins its two hearings sample for sample, other speeds, seeks and a new episode end a stretch, only 30 s stay, nothing joins a graph Chrome has not let start, and the switch going off stops the copy and frees the buffer; also the shared silence test and WAV encoder. `netflix-content` cuts a heard line with no replay or recorder frame, plays on a line stopped partway, replays one not heard, and records a `{gif}` with tab capture concealed while its sentence audio comes from the line audio, which a failed GIF recording does not take with it. Netflix's real playback and protected video are not covered by any automated suite, nor are preview availability and image quality on a signed-in title (see [capture research](../docs/netflix-screenshot-research.md)); `chrome-netflix-mining.mjs` runs the capture grant and the recording in a real Chrome on a fixture page. |
+| `netflix`, `netflix-subtitles`, `netflix-page`, `netflix-content`, `netflix-capture`, `netflix-gif`, `netflix-audio`, `netflix-preview`, `sentence-audio` | Experimental Netflix mining without Netflix: the flag, WebVTT/TTML parsing from `test/data/netflix/` (lines written for these tests), the page hooks, the player replay and a line played on without a seek, hover pause, the recorder's clock fit, GIF encoding, and the preview helper. `netflix-audio` drives the line audio with a jsdom video on a scripted timeline and fake Web Audio: a line heard at 1× is cut to within 2 ms of its media time, the silence between a pause and its event is not heard, a line paused and played on mid-block joins its two hearings sample for sample, other speeds, seeks and a new episode end a stretch, only 30 s stay, nothing joins a graph Chrome has not let start, and the switch going off stops the copy and frees the buffer; also the shared silence test. `sentence-audio` levels a quiet and a loud line to −20 dBFS, stopping a click at −1 dBFS, and encodes a line as a mono 64 kbit/s MPEG-1 Layer III MP3 at its rate. `netflix-content` cuts a heard line with no replay or recorder frame, plays on a line stopped partway, replays one not heard, and records a `{gif}` with tab capture concealed while its sentence audio comes from the line audio, which a failed GIF recording does not take with it; a line the line audio kept as exact zeros, and every later line of the page, is recorded with tab capture; a subtitle note's GIF hides Netflix's drawing while its line replays and is cropped to a letterboxed or pillarboxed video's picture, and its screenshot hides that drawing while it is taken and sends the same crop. Netflix's real playback and protected video are not covered by any automated suite, nor are preview availability and image quality on a signed-in title (see [capture research](../docs/netflix-screenshot-research.md)); `chrome-netflix-mining.mjs` runs the capture grant and the recording in a real Chrome on a fixture page. |
+| `youtube`, `youtube-subtitles`, `youtube-page`, `youtube-content` | YouTube mining without YouTube: its global option, on by default, the scripts it registers and that the manifest exposes only the recorder page to `www.youtube.com`; json3 parsing from `test/data/youtube/` (captions written for these tests in YouTube's json3 shape): a typed track's cues, and an auto-generated window's lines ending where the next line starts while staying matched until they leave the screen; the page script (`netflix-page.js` on `www.youtube.com`) posting each json3 file the player loads with its video and language and nothing else, leaving JSON as YouTube's own, which video the player plays (on navigation and on the main video's media events), live streams, and replays, pauses and resumes through YouTube's player methods, refused while an ad plays; the reader (the video-site layer with YouTube's description) pinning a caption row's cue in the player's video, the latest file as the video's track and its language, previews' timelines not piling up, an ad's captions and sound kept for no video, a `{gif}` cropped to the video, hover pause and lookups of a caption pausing, the page around the player and ads not; the video frame for `{screenshot}` and the recorder's crop, letterboxing included. |
+| `crunchyroll` | Experimental Crunchyroll mining without Crunchyroll: the flag after Netflix's, the scripts it registers and what the manifest exposes to `www.crunchyroll.com`; the page script (`netflix-page.js` on `www.crunchyroll.com`) reading no subtitles, leaving JSON as the page's own, and replaying, pausing and resuming through the player's `<video>`; the reader (the video-site layer with Crunchyroll's description) fed by a user script's posts: a hovered line in `[data-hachidori-subtitles]` pinning its cue on a localised watch address, the whole cue as the root sentence, a timeline posted again replacing the track's, and one `resend` asked when there is none. |
 | `note-editor` | The personal-dictionary pencil on term, kanji and missing-word views. |
 | `pitch-accent-colors`, `pitch-badges` | Pitch colours at 3:1 in every palette; Yomitan's pronunciation markup in the popup, with every accent in the first and later entries whatever their frequency tags, each repeated accent drawn once. |
 | `popup-scale`, `popup-theme`, `progressive-results` | Popup scale, AUTO appearance, the host attributes of Design options and progressively appended results. |
@@ -232,6 +235,7 @@ see [benchmark/README.md](../benchmark/README.md).
 | `recommended-dictionaries`, `recommended-install-client`, `setup-installer`, `setup-state` | The catalogue as the single description of the recommended set, the installer's runs, the revisioned setup record and mining capabilities. |
 | `release-compatibility` | The manifest, minimum Chrome, current Chrome and release tag share one contract. |
 | `scan-delay-settings`, `sentence` | Scan delay controls; Yomitan's sentence boundaries. |
+| `script-store` | Advanced → User scripts → Script Store on settings.html's markup: the catalogue's shape, refused whole when it is not the repository's; nothing fetched before Check for scripts; Install, Installed and Update following the stored packages; a failed check; the `store` field's validation; View code showing each part read-only and staying open across redraws; the updates a check offers to Your scripts. |
 | `search-bridge` | The search page's sandboxed frame (#644) and `search.html`: every request the content scripts' reader sends is forwarded and any other refused, of option writes only a Toggle option keybind's; only the reader's stored keys, without the AnkiConnect key, and its events reach the frame; the frame's debug records are measured and redacted again and update only its own; `search.html` connects only its own frame's first offer, gives the user's script only to a sandboxed frame and starts again when the frame navigates; the frame's scripts read and send only what is forwarded; and the frame offers its one port to the extension's origin alone, connects once, reports failures through `runtime.lastError` as Chrome's callbacks do, takes the Clipboard monitor's text from `search.html`, and keeps its own API when Firefox 153 does not sandbox it; the frame's history requests (add, list, edit and remove, nothing else), a line kept only while the history is on, with the limit and the window `search.html` names, and each change sent to the frame. |
 | `search-history` | The search page's line history (`search-history.js`), on `indexeddb-fake.mjs`: each line with its time, source and page, a repeat of the newest kept once, the newest lines up to the limit, lists from either side of a line, edits, removals, prunes and clears, and every change heard by every open page. |
 | `search-lines` | The searched text's cursor (`search-lines.js`), the port of Rubi's `core/text_rows.c`, on cases from Rubi's `test_text_rows.c` in UTF-16 units: rows and columns, reading order across rows, a one-row text's ends, Japanese-only stops, Right past the matched word and Left back over up to 16 Rights. |
@@ -242,7 +246,8 @@ see [benchmark/README.md](../benchmark/README.md).
 | `sharing-protocol`, `sharing-client`, `sharing-host`, `sharing-settings` | The sharing wire contract, link generations, retired relay clients and Settings → Sharing. The relay's own checks live in [hachidori-anki](https://github.com/bee-san/hachidori-anki#develop-and-test). |
 | `sharing-profiles` | Sharing with language profiles (docs/languages.md 17.3-17.6) through the worker's own sharing code, an in-memory relay and older and profile-aware linked browsers: today's frames for a single-profile host, the opt-in and its refusals, the Japanese view in hellos, change frames and replies, forced reconnections with requests in flight, profile requests through a link, unlink and overlay mode with profiles, and the allowlists' `profileId`. |
 | `theme-renderer` | The popup theme renderers (Nazeka, Plain, JL, Bee, Crystal): their DOM, actions, tabs, Notes, the Design settings each theme declares and the colour variants it lists. |
-| `toolbar` | The toolbar toggle and its revision conflicts; Search beside Settings and Reading's switch for it. |
+| `toolbar` | The toolbar toggle and its revision conflicts; Search beside Settings and Reading's switch for it; the profile the tab's site is read with and "Use {name} on this site" (docs/profiles.md 10). |
+| `user-script-settings` | Advanced → User scripts' list and editor on settings.html's markup: a row's Update to once a check finds one, a name and JavaScript or CSS before Add script, the example a new script starts from and saves as none when unchanged, Edit and Cancel, the switch, the arrows and Delete's confirmation saving with focus kept on the row, Import files' .js and .css, and, with a stand-in code editor, nothing loaded before the editor opens, the textareas' text carried over, counts and syntax errors under each box, and the textareas kept when it cannot load. |
 | `word-highlights`, `word-status-overrides` | Word highlighting with jsdom and a fake engine (#520), and the Mark as known/Ignore record. |
 | `yomitan-parity` | The renderer against Yomitan's own output at 67db60d (each card's dictionary tag at d3c54c1), written inline. |
 
@@ -320,13 +325,14 @@ wasm module or the fixtures are missing.
 | `anki.mjs` | First-run Anki detection, the worker's Anki routes, word status and its overrides through the worker's storage queue, screenshots, linked Settings discovery. |
 | `backup.mjs` | The backup relay and lifecycle port, automatic backups in the worker, Settings retention. |
 | `netflix.mjs` | The recorder port is kept only for the recorder page in a watch tab while the switch is on, a page's line audio is held only for its own top-frame watch document while the switch is on, and a Netflix page open before the switch went on gets the Netflix scripts in its own top-frame document, which its reader asks for once and then follows the switch with. |
+| `youtube.mjs` | YouTube's recorder port and line audio are kept only for YouTube's own recorder page and top-frame YouTube document while YouTube mining is on (Netflix's switch, page and requests do not count), a YouTube page open before the switch went on gets the YouTube scripts and its reader follows the switch with them, a caption note's `{screenshot}` on a YouTube page is the video's frame from the exact document, a frame read from another document fails the screenshot, and other text's and the switch off keep the viewport, a `{gif}` recording forwards a crop that fits in the tab and drops one that does not, a caption under the player's control bar is scanned from its own text while the switch is on and outranks the bar's own text over it, while a menu's text over it comes first, and with automatic switching a caption takes its track's language's profile. |
 | `updates.mjs` | The managed-update schedule and checks in the worker, and Settings' update controls. |
 | `lookup-stats.mjs`, `audio.mjs` | Lookup statistics and the audio relay in the worker. |
 | `custom-dictionary.mjs` | The personal dictionary's storage ownership, its engine transaction through real WASM, and its Settings section. |
 | `recommended.mjs` | The five trusted recommendations, the shared dictionary-group module, and the Settings installer. |
 | `settings.mjs`, `library.mjs` | Settings navigation, reader controls and autosave; library management, groups, removal, batch imports that wait for a busy engine, retry and cancel, and MDX imports. |
 | `startup.mjs`, `design.mjs`, `source-highlight.mjs` | The startup page (welcome, installer runs, recovery, practice, visual novel scenes), the Design preview, source highlighting. |
-| `content.mjs`, `content-harness.mjs`, `content-*.mjs` | The real `content.js`, with `content-dictionaries.js` and `content-scan.js`, in jsdom pages: stale kanji replies; popup visibility, fullscreen hosts, failures and option revisions; the popup's closed shadow root, with Custom JavaScript's bridge or without it and for a lookup that starts before the stored options arrive (#645), and the open one the search page's frame gives saved Custom JavaScript (#644); lookup counts; blur, which a first result without definitions never takes (#620); scanning and selections; activation, scan delays and keybinds; nested popups and media; Notes; the search page's docked results, looked up again when a lookup option such as #620's changes, its click lookups on the query and in the results (#656), and a search from the searched text's cursor resolving to the length its result matched (`content-search.mjs`). |
+| `content.mjs`, `content-harness.mjs`, `content-*.mjs` | The real `content.js`, with `content-dictionaries.js` and `content-scan.js`, in jsdom pages: stale kanji replies; popup visibility, fullscreen hosts, failures and option revisions; the popup's closed shadow root, with Custom JavaScript's bridge or without it and for a lookup that starts before the stored options arrive (#645), and the open one the search page's frame gives saved Custom JavaScript (#644); lookup counts; blur, which a first result without definitions never takes (#620); scanning and selections; activation, also a profile's own by website and held key (docs/profiles.md 7.2), scan delays and keybinds; nested popups and media; Notes; the search page's docked results, looked up again when a lookup option such as #620's changes, its click lookups on the query and in the results (#656), and a search from the searched text's cursor resolving to the length its result matched (`content-search.mjs`). |
 | `engine.mjs` → `engine-replacement.mjs` → `engine-updates.mjs` → `engine-library.mjs` → `engine-lookup.mjs` → `renderer.mjs` → `engine-restart.mjs` → `engine-storage.mjs` | One scenario on one engine: boot and relay, storage ownership and `hd_import`, atomic replacement, trusted recommended imports and managed updates, library state (migration, CAS ownership, titles, reloads), every read path and error path, the renderer against the engine's replies, `hd_remove`, the trained layout, a restart, then isolated imports, paged dictionaries and blob-backed IDBFS. |
 
 The fakes cover only the Chrome surface the extension actually touches:
@@ -391,17 +397,17 @@ Its steps run in this order, in one profile:
 | `session.mjs` | Shared setup: launching Chrome, the page server, Fetch interception helpers and Settings helpers; then the extension loads, its branding, sharing by default and the browser shortcuts. |
 | `popup-reader.mjs` | Reading the closed-shadow popup through CDP, and the hover helpers. |
 | `first-run.mjs` | The startup page's first-run setup with intercepted catalogue downloads (held, failed once, with and without `Content-Length`), Resume setup, reconnecting, Retry, the Anki check, practice, the Settings exclusion, then **Remove all imported dictionaries**. |
-| `settings.mjs` | First-run Anki detection of an existing Kiku setup, Settings autosave, save feedback and option transport, Design, Audio, Anki Settings and glossary export, dictionary CSS isolation. |
+| `settings.mjs` | First-run Anki detection of an existing Kiku setup, Settings autosave, save feedback and option transport, Design, Audio, Anki Settings and glossary export, dictionary CSS isolation, the User scripts notice's way to Hachidori's details page, and the User scripts code editor: labels, the example, Tab, Esc then Tab, search, syntax errors, Load .js file, Save, and 4.5:1 code colours in every palette. |
 | `recommended.mjs` | Recommended dictionaries on desktop and narrow pages, the offscreen engine (wasm under the CSP, pthreads, one offscreen document), the Settings installer across a reload, a failure and Retry. |
 | `import.mjs` | The `.zip` input, import into OPFS and storage, batch import and re-import, the dictionary row. |
-| `library.mjs` | Settings navigation and keyboard access, the Google Docs flag, popup themes and the first frame, positions, bulk updates, reordering, aliases, groups, kanji choices. |
+| `library.mjs` | Settings navigation and keyboard access, the Google Docs setting, popup themes and the first frame, positions, bulk updates, reordering, aliases, groups, kanji choices. |
 | `custom-dictionary.mjs` | Settings saves a personal source through the real importer. |
 | `reader.mjs` | The reading tab: popup resizing, hit testing, multiline placement, zoom, glyph boxes, wheels, the first inflected-verb popup, and Dark Reader isolation in a tab of its own. |
 | `counts.mjs` | Lookup counts, definition blur, Anki maturity blur, word highlighting. |
 | `popup.mjs`, `nested.mjs`, `tabs.mjs`, `layout.mjs` | Frames and fullscreen, staying in place, tab switches, deinflection, cards, links, furigana; nested lookups; dictionary tabs, columns and kanji groups; compact summaries, glossaries, tables, the action row, dynamic headwords, count layout, the audio chooser. |
 | `activation.mjs`, `metadata.mjs`, `anki.mjs` | Activation keys and selections, the source-highlight fallback; frequency direction, metadata, a later entry's pitch accents after twelve frequency tags, a word that only frequency and pitch dictionaries have shown first without definitions only while Reading → Results asks for it (#620), and a reading only they have after the word a dictionary defines (#658), popup audio; mining to a fake AnkiConnect. |
 | `kanji.mjs`, `popup-content.mjs`, `notes.mjs` | Clicked-kanji navigation, Back and Forward on Alt+B and Alt+F; the hover highlight, Escape, structured content, non-Japanese text, Note drafts; term and kanji Notes. |
-| `search.mjs` | The search page (#610): its shortcuts, the toolbar's Search and Reading's switch for it, the popup window at the size Reading → Search page sets (#656), its Clipboard monitor off by default with nothing read from the clipboard (#639), real results docked under the box through clicks and Escape, typing and pasting, a miss, and live theme changes; Look up words with a click (#656), off by default, then a click on a word of the query or of the results, and a drag that selects; the Anki Template switch (#656), hidden with one Template, over the frame's invisible copy, chosen by key and by pointer; Custom JavaScript there (#644), which runs only once Allow User Scripts is on and reaches the docked result. |
+| `search.mjs` | The search page (#610): its shortcuts, the toolbar's Search and Reading's switch for it, the popup window at the size Reading → Search page sets (#656), its Clipboard monitor off by default with nothing read from the clipboard (#639), real results docked under the box through clicks and Escape, typing and pasting, romaji typed into the box as kana until switched off (#769), a miss, and live theme changes; Look up words with a click (#656), off by default, then a click on a word of the query or of the results, and a drag that selects; the Anki Template switch (#656), hidden with one Template, over the frame's invisible copy, chosen by key and by pointer; Custom JavaScript there (#644), which runs only once Allow User Scripts is on and reaches the docked result. |
 | `updates.mjs` | Managed updates: scoped checks, Check now, Update all, the global and per-dictionary schedules, real alarms, a failed update, hovering through an update, alarm recreation after a worker restart. |
 | `restart.mjs` | Backups and atomic replacement in Chrome, then `SIGKILL` and a relaunch on the same profile: settings, counts, setup, the library, OPFS and lookups survive; removal. |
 | `memory.mjs`, `media.mjs`, `file-access.mjs` | Low memory mode, the RAM default, entry and hash storage; lookup bounds, deep structured content and dictionary media; saved-page setup with Chrome's file access. |
@@ -492,8 +498,9 @@ These run separately:
   fixtures), aliases, disables, favourites, reorders and groups them, saves a
   personal source, checks for updates, sets the default and a per-dictionary
   schedule, changes Reading, Design, Audio, Anki, keybind, backup and
-  experimental settings, counts lookups, marks a word known and one ignored, and
-  exports through a real Chrome download. This checkout restores that file
+  experimental settings, counts lookups, marks a word known and one ignored,
+  saves a user script (or the older Custom JavaScript), and exports through a
+  real Chrome download. This checkout restores that file
   through Settings in a fresh profile: every item must come back equal, or
   differ only by a documented rule the check asserts (switches restore by name,
   a promoted switch becomes its setting, a newer setting keeps its default, a
@@ -516,7 +523,7 @@ These run separately:
   copies and cuts or a copy made while a Note is written; a 300,000-character
   copy must be searched, and read, as its first 1,000 characters; Settings must
   not be able to read the clipboard. Only text the reader would search may reach
-  the search page's frame, where Custom JavaScript runs; a click on the switch
+  the search page's frame, where user scripts run; a click on the switch
   must leave the reader's keybinds working (Alt+P plays the result), a click on
   the focused switch must leave focus on it, and a 120 ms touch tap must hand
   focus back like a click (#644).
@@ -543,7 +550,9 @@ These run separately:
   AnkiConnect with its earlier line as the sentence; the keys follow a rebound
   keybind and leave other controls alone; the history's switch, which ends a
   visit, and a walk in the box on its draft, when turned off; a second page in
-  the popup window; Settings → Advanced's count, lowered limit (a refused save
+  the popup window, where Tab past the result comes back to the box with its
+  text selected, Shift+Tab keeps its order, and the popup window shortcut
+  brings the window forward with the box's text selected (#768); Settings → Advanced's count, lowered limit (a refused save
   deletes nothing) and Clear history, whose status stays off Reading's rail
   link; and `HDSearchHistory`, which lists, edits and removes lines, tells of
   each change, pauses the Clipboard monitor's text and looks a word up.
@@ -562,7 +571,7 @@ These run separately:
   downloads are answered 503.
 - **`chrome-overlay.mjs`** runs overlay mode (GameSentenceMiner): capability
   Settings, glyph selection, host events, Anki readiness, links after hovers and
-  drags.
+  drags, and user scripts in the page's own world.
 - **`chrome-sharing.mjs`** launches two real Chromes and the pinned Hachidori
   Relay (unpacked from the downloaded add-on with Python's `zipfile`, on
   `HACHIDORI_SHARING_PORT`, default 18771), links them, looks up, writes options
@@ -588,21 +597,35 @@ These run separately:
   `chrome-languages/builds.mjs`; the sharing suite needs `python3` and the
   relay from `HACHIDORI_RELAY_SERVER`, `HACHIDORI_ANKI_ADDON` or the pinned
   release.
+- **`chrome-languages/profiles.mjs`**, run by `node test/run.mjs chrome-languages`
+  after them, covers Settings → Profiles (docs/profiles.md 9) in a
+  Japanese-only installation: the section appears with its switch, Copy makes
+  a named copy that Settings then shows, a name typed in the list is stored, a
+  website rule added there makes a lookup on that host use the copy and its
+  own activation (no key there, the default profile's Shift without the
+  rule), the toolbar button's popup names the site's profile and its "Use
+  Video on this site" adds the rule the open page then follows, the list's
+  default choice applies without a rule, the `ja` profile cannot be
+  removed while it has copies, and removing the copy returns the records to
+  the single-profile shape. It saves the section in the light and dark
+  palettes as `test/tmp/languages/profiles-light.png` and `profiles-dark.png`.
 - **`chrome-language-pack.mjs`** (`node test/run.mjs chrome-language-pack`)
   checks one language pack of `extension/vendor/languages/` with a real
   dictionary: the check each language's pack passes before it merges. It is
-  not in CI, because it needs the dictionary. In a fresh profile Settings
-  adds the language (`HACHIDORI_LANGUAGE`) beside Japanese and imports the
-  dictionary (`HACHIDORI_DICTIONARY`, any Yomitan .zip) into it. Each case of
+  not in CI, because it needs the dictionary. In a fresh profile, with
+  Multiple languages turned on, Settings → Advanced → Languages adds the
+  language (`HACHIDORI_LANGUAGE`) beside
+  Japanese and Settings imports the dictionary (`HACHIDORI_DICTIONARY`, any
+  Yomitan .zip) into it. Each case of
   `HACHIDORI_CASES` (`sentence<TAB>word<TAB>expected headword`, by default the
   pack's practice sample) is a page in the language, hovered where the pack's
   scan starts; the first result's headword must be the expected one. The
   first result is added to a fake AnkiConnect, and the toolbar switches to
   Japanese and back. It prints one JSON summary line and saves screenshots of
-  the language dialog, the switcher and the first lookup. Its header lists
-  the inputs; `test/data/language-pack/` has the English, Arabic and Japanese
-  cases it was proved with (for kaikki-to-yomitan's dictionaries and
-  Jitendex).
+  Settings → Advanced → Languages, the switcher and the first lookup. Its
+  header lists the inputs; `test/data/language-pack/` has the English,
+  Arabic and Japanese cases it was proved with (for kaikki-to-yomitan's
+  dictionaries and Jitendex).
 - **`chrome-dark-reader.mjs`**, called by the primary Chrome suite, runs the pinned
   Dark Reader API build against the production popup in a tab of its own. It
   checks Default, Light, Dark, High contrast and Custom CSS while the page
@@ -618,7 +641,9 @@ These run separately:
   UI are outside this check.
 - **`chrome-theme-contrast.mjs`** samples a monochrome and an untagged SVG in
   every palette plus emulated forced colors (3:1 normally, 20:1 forced) and the
-  word-highlight lines on light and dark pages; `test/tmp/ci/theme-contrast.png`
+  word-highlight lines on light and dark pages. It also compares page text pixels
+  before and after the popup opens (#751); enable LCD antialiasing in fontconfig
+  to reproduce the original saturation failure on Linux. `test/tmp/ci/theme-contrast.png`
   is its filmstrip. Chrome emulation does not replace a check on a real Windows
   contrast theme.
 - **`chrome-netflix-subtitle-drag.mjs`**, included in `test:chrome`, exercises real
@@ -628,25 +653,76 @@ These run separately:
   also plays a real canvas-backed video through the production page command
   listener without Netflix's private API, checking hover/lookup pause and resume.
   It writes `test/tmp/ci/netflix-subtitle-drag.png`; no Netflix service is contacted.
+- **`chrome-youtube.mjs`**, included in `test:chrome`, mines a fixture page
+  served at a YouTube watch address by request interception, with a fake
+  YouTube player whose `<video>` plays a different tone each second and whose
+  caption file it loads as json3 through `XMLHttpRequest`, as YouTube's does;
+  the browser resolves no host but `127.0.0.1`. The player's file reaches the
+  reader without Hachidori fetching anything; the player's controls are
+  auto-hidden and its invisible control bar lies over the caption with its
+  time display over the word, as YouTube's can, so every lookup of the word
+  finds the caption's glyph in its own text over the time display's; hovering the playing caption
+  pauses and leaving resumes it through the player; a line heard at 1× gets
+  the whole cue as its sentence and its audio, the cue with its pads, with no
+  replay, player call or recorder frame; `{screenshot}` is the video's own
+  frame (a canvas stream's size and colour); the player's next video has its
+  own timeline; and with the switch off nothing pauses. It writes
+  `test/tmp/ci/youtube-popup.png`. With `HACHIDORI_YOUTUBE_GIF=1`, headful
+  (`xvfb-run -a`) and on Chrome 152, it also clicks the toolbar button through
+  CDP and checks a `{gif}` note's GIF has the player's shape, writing
+  `test/tmp/ci/youtube-line.gif`.
+- **`chrome-more-buttons.mjs`**, included in `test:chrome`, checks More custom
+  buttons against a fake AnkiConnect that holds a note for 漢字, with a Template
+  that overwrites. Design → Custom buttons adds View in Anki, Mine as kana and
+  a script button through its form; on 漢字 View in Anki shows beside
+  Overwrite and opens the note in Anki's browser, Mine as kana adds a note whose
+  Front is かんじ with 漢字's definitions, and a user script hears the script
+  button and runs View notes through `hachidori-action`, which a page's own
+  event cannot. View in Anki hides on 読む, which Anki lacks. It writes
+  `test/tmp/ci/more-buttons-settings.png` and `more-buttons-popup.png`, with
+  `-dark` and `-forced-colors` copies of the popup.
+- **`chrome-crunchyroll.mjs`**, included in `test:chrome`, mines a fixture page
+  served at a Crunchyroll watch address by request interception, with a
+  Bitmovin-style player around a `<video>` that plays one tone until 2.75 s and
+  another after it, and a stand-in for the user script that shows the
+  subtitles (the Script Store's Jimaku Player): it marks its line for Hachidori
+  and posts its WebVTT on load and again when the reader asks. The browser
+  resolves no host but `127.0.0.1`. The page is open before the switch goes on,
+  so its late reader asks for the timing it missed and gets it; hovering the
+  playing line pauses the `<video>` and leaving resumes it; a line heard at 1×
+  gets the whole cue as its sentence and its audio, the cue with its pads and
+  each tone where it played, with no replay; and with the switch off nothing
+  pauses. It writes `test/tmp/ci/crunchyroll-popup.png`. With
+  `HACHIDORI_CRUNCHYROLL_AVIF=1`, headful (`xvfb-run -a`) and on Chrome 152, it
+  also clicks the toolbar button through CDP and checks that a `{gif}` note in
+  the AVIF format gets an animated AVIF cropped to the video, whose frames
+  change and show neither the player's controls nor the user script's button,
+  writing `test/tmp/ci/crunchyroll-line.avif`.
 - **`chrome-netflix-mining.mjs`**, outside the default runs (`xvfb-run -a`;
   headless Chrome records tab audio as silence), mines a fixture page served at
   a Netflix watch address into a fake AnkiConnect. Request interception serves
   the page, and the browser resolves no host but `127.0.0.1`, so nothing,
   not even a preconnect, reaches Netflix. The video's sound is a
-  different tone each second, and each note's WAV, decoded, must be the cue
-  with its pads, audible except within 125 ms of its ends, with exactly the
+  different tone each second, and each note's MP3, decoded by Chrome, must be
+  the cue with its pads (and the MP3's own delay and last frame), audible except within 125 ms of its ends, with exactly the
   padded cue's seconds' tones, each change of tone within 125 ms. The page is
   open before the switch goes on: it gets the Netflix scripts, pauses and
   resumes, and says to reload. Without a toolbar click it records a line
   already heard (no seek, player call or recorder frame), one not heard
   (replayed audibly, no recorder frame) and one hover pause stopped partway and
   played on; with `{gif}` mapped, or on a page whose own Web Audio graph has
-  the video, the note asks for the toolbar button. After the click (CDP's
+  the video, no note is added and the popup asks for the toolbar button. After
+  the click (CDP's
   `Extensions.triggerAction`, which grants tab capture as a click does, and
   which Chrome 128 lacks), that page's line is recorded from the tab, and one
-  replay records a decodable looping GIF and the WAV. Playback is restored,
+  replay records a decodable looping GIF and the MP3. Playback is restored,
   hover pause pauses and resumes, and Netflix's other player session, listed
-  last, is never touched.
+  last, is never touched. A `{screenshot}` note from the subtitle of a page
+  whose 4:3 picture the player pillarboxes on a red page, under fake Netflix
+  controls and a paused-title overlay that fade over two seconds, stores only
+  the picture: the decoded JPEG is its size and, inside its edges, its colour.
+  Once the picture turns black, the note stores the player's seek preview
+  instead: the preview's size and colour.
 - **`chrome-custom-buttons-templates.mjs`** needs an isolated real Anki with
   AnkiConnect on `HACHIDORI_ANKI_URL`; it creates only its `Hachidori I23` decks
   and note types and deletes only notes tagged `hachidori-i23-e2e`.
@@ -669,6 +745,12 @@ These run separately:
   jsdom Settings tests and the smoke loader evaluate as one script.
 
 ### Firefox suites
+
+`node test/chrome-video-formats.mjs` is also run before the primary Chrome E2E
+suite. It loads the production animation worker under the extension's CSP,
+independently decodes every GIF/WebP/AVIF frame and its timing and loop count,
+and decodes MP3 and Opus sentence audio to check duration and level. It writes
+`test/tmp/ci/video-formats.json` and `video-mining-settings.png`.
 
 The Firefox build (`scripts/build-firefox.py`, written to
 `test/tmp/firefox-extension` by the launcher) runs in a real Firefox through
@@ -694,11 +776,11 @@ extracted release ZIP, and `HACHIDORI_FIREFOX_PROFILE` keeps the profile.
   | `first-run.mjs` | Start setup downloads the five recommended archives (intercepted), one failing once and installed by Retry; an unreachable Anki; practice looks up its word; Finish; Remove all imported dictionaries. |
   | `import.mjs` | Settings imports a Yomitan ZIP into IndexedDB, a batch with a malformed archive, a replacing re-import; an alias, disabling and a group. |
   | `reader.mjs` | Shift-hover lookups, deinflection, furigana, the source highlight, frequency and pitch, structured content, its image and the dictionary's `styles.css`, Latin text, Escape, a frame, a nested lookup, kanji and Back, Alt+ArrowDown, a selection, lookup counts, click-to-reveal blur, every registered popup theme, custom CSS and the toolbar switch. |
-  | `settings.mjs` | The Note form, autosave, the Design preview, keybinds, Firefox's shortcut manager, Custom JavaScript saved before Firefox grants the optional `userScripts` permission and run once it does, reaching the popup through `host.shadowRoot` while the page sees no root, Get debug info. |
+  | `settings.mjs` | The Note form, autosave, the Design preview, keybinds, Firefox's shortcut manager, a user script typed into Advanced → User scripts' code editor, its code coloured and readable, before Firefox grants the optional `userScripts` permission and run once it does, reaching the popup through `host.shadowRoot` while the page sees no root, Get debug info. |
   | `search.mjs` | The popup window opens one search page, at the size Reading → Search page sets (#656), and brings it forward on a second request; a typed word's lookup docks under the search box; the Clipboard monitor switch grants and gives back `clipboardRead`, a click on it hands focus back to the page, and Japanese copied to Firefox's clipboard is searched while it is on and not once it is off (#639); Custom JavaScript runs there from Firefox 154 and reaches the docked result (#644); a click on a word of the query shows its results with Look up words with a click on, and the Anki Template switch's choice becomes the built-in Template (#656); the search history keeps typed lines, Up and Down in the box walk them back to the draft, Right moves the searched text's cursor and looks the next word up, Up past its top row shows the earlier line between its neighbours, and `HDSearchHistory` lists the lines, edits one and looks a word up. |
   | `anki.mjs` | URL pronunciation playback; Anki discovery, Add to Anki with a page screenshot and View in Anki against a fake AnkiConnect on the page server; word highlighting. |
   | `backup.mjs` | Check now and Update against a local HTTPS update server; Export backup asking where to save and saving through Firefox's downloads; restoring the 0.1.1 and 0.3.0 Chrome backups in `test/data/backups/`; restoring the Firefox backup in a fresh profile. |
-  | `sharing.mjs` | Settings downloads the pinned relay, which runs from that archive; this Firefox shares through it and a second Firefox links and looks words up. |
+  | `sharing.mjs` | Settings downloads the pinned relay (answered from `HACHIDORI_ANKI_ADDON` when it is set), which runs from that archive; this Firefox shares through it and a second Firefox links and looks words up. |
   | `restart.mjs` | The engine keeps its dictionaries past Firefox's 30-second idle limit with every tab closed; a restart on the same profile keeps the library, settings and counts; removal; Access local files in `about:addons` and a `file:` lookup. |
 
   WebDriver BiDi does not report the background page's own requests and will
@@ -714,14 +796,16 @@ extracted release ZIP, and `HACHIDORI_FIREFOX_PROFILE` keeps the profile.
   plays pronunciation audio on hosts with no audio device.
 - **`firefox-languages.mjs`** (`node test/run.mjs firefox-languages`,
   docs/languages.md 18) runs on `firefox-e2e`'s session and harness, with its
-  own plan of six checks, in a profile of its own. It tests a copy of the
+  own plan of seven checks, in a profile of its own. It tests a copy of the
   Firefox build, written to `test/tmp/firefox-languages/` by the launcher with
   `chrome-languages/builds.mjs`, whose registry holds Japanese and the English
   and Arabic fixture packs of `test/data/languages/`, whatever packs the build
-  ships. The first run offers those packs and chooses English, Settings adds
-  Arabic, each profile imports its fixture dictionary
-  (`make-language-fixtures.mjs`), an English hover finds
-  *run* in *running*, the toolbar switches to Arabic and the badge reads `AR`,
+  ships. The welcome card has no language menu, Multiple languages is turned
+  on and Settings → Advanced → Languages adds English and Arabic, each profile imports its fixture
+  dictionary (`make-language-fixtures.mjs`), Use for lookups makes English
+  active, an English hover finds
+  *run* in *running*, on a page opened before English was added and on one
+  opened after, the toolbar switches to Arabic and the badge reads `AR`,
   and a hover on الكتاب on a right-to-left page finds كتاب in a popup that is
   English and left to right, its deinflection trail reading the matched form
   first. It serves its two reading pages itself and saves both lookups under
@@ -838,7 +922,7 @@ compiler. Nothing else needs a native compiler.
 | `HACHIDORI_FALLBACK_EXTENSION` | where `chrome-fallback.mjs` writes its temporary extension copy |
 | `HACHIDORI_HEADLESS=shell`, `HACHIDORI_DUMPIO=1` | `chrome-e2e.mjs` on the old headless shell; Chrome's own output |
 | `HACHIDORI_WASM_VARIANT` | `threaded-idbfs` or `fallback` for `node-smoke.mjs` |
-| `HACHIDORI_SHARING_PORT`, `HACHIDORI_ANKI_ADDON`, `HACHIDORI_RELAY_SERVER` | the sharing relay's port, a local add-on archive, the relay server script to run |
+| `HACHIDORI_SHARING_PORT`, `HACHIDORI_ANKI_ADDON`, `HACHIDORI_RELAY_SERVER` | the sharing relay's port, a local add-on archive (CI downloads the pinned one with retries and sets it for chrome-sharing, chrome-languages and firefox-e2e), the relay server script to run |
 | `HACHIDORI_ANKI_URL`, `HACHIDORI_CUSTOM_BUTTONS_*` | the real-Anki custom-buttons harness |
 | `HACHIDORI_LANGUAGE`, `HACHIDORI_DICTIONARY`, `HACHIDORI_CASES`, `HACHIDORI_SCREENSHOTS` | `chrome-language-pack.mjs`: the pack's code, the dictionary .zip, the cases file and the screenshot directory (default `test/tmp/language-pack/<code>/`) |
 | `HACHIDORI_AUTOMATIC_BACKUP_BENCHMARK`, `HACHIDORI_AUTOMATIC_BACKUP_BROWSER_BENCHMARK`, `HACHIDORI_SHARING_BENCHMARK` | write benchmark evidence to that path |
@@ -853,3 +937,18 @@ compiler. Nothing else needs a native compiler.
 - Content scripts do not run on `chrome-extension://`, `about:blank`, or `file://`
   without a per-extension opt-in, so the Chrome suite serves its reading pages
   over `http://127.0.0.1`.
+
+## MCP configuration
+
+`node --test test/mcp-host.test.mjs` exercises MCP requests through the production
+shared-request dispatcher: nested settings patches, credential preservation,
+stale revisions, script edits and explicit host-language selection. Generate
+fixtures first as for the other service-worker contract suites. The companion
+hachidori-mcp repository tests the stdio CLI and the real Python relay/Chromium
+connection.
+
+`anki-deleted-notes.test.mjs` runs Add → delete → preflight → View → Add through
+the production gateway, worker and persistent duplicate index. It covers Prevent
+and Overwrite with both direct expression and custom first-field identities.
+Its disposable fake endpoint returns AnkiConnect's actual `{}` missing-note
+placeholder; it does not touch a real Anki collection.

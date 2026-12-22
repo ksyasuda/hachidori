@@ -12,16 +12,15 @@
 // the Netflix scripts, so that hovering the playing line pauses it through the
 // player and leaving resumes it, and its note says that the episode's timing
 // needs a reload. After the reload it mines the subtitle word through the real
-// popup. Each note's WAV, decoded, must be the cue with its pads, audible
+// popup. Each note's MP3, decoded, must be the cue with its pads, audible
 // except within 125 ms of its ends, with the tone of every second the padded
 // cue covers and no other, each change of tone within 125 ms of its place:
 // - before any click on Hachidori's toolbar button: a line the viewer heard is
 //   cut from what was kept (no seek, player call or recorder frame), a line
 //   not heard is replayed audibly through the player (no recorder frame), and
 //   a line hover pause stopped partway plays on to its end without a seek;
-//   with {gif} mapped too, the note says Chrome has not let Hachidori record
-//   the tab and still gets the sentence audio, and on a page whose own Web
-//   Audio graph has the video, sentence audio says the same;
+//   with {gif} mapped too, or on a page whose own Web Audio graph has the
+//   video, no note is added and the popup asks for the toolbar button;
 // - after the click (CDP's Extensions.triggerAction runs the action as a click
 //   does, which grants tab capture on the tab), that page's line is recorded
 //   from the tab while it replays, and one replay of a line never heard
@@ -50,6 +49,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { answerAnkiConnect } from "./anki-connect-fake.mjs";
+import { MP3_SLACK_MS, decodeSentenceAudio } from "./sentence-audio-decode.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const require = createRequire(resolve(root, "test/tooling/package.json"));
@@ -61,6 +61,8 @@ const profile = mkdtempSync(resolve(tmpdir(), "hachidori-netflix-mining-"));
 const WATCH = "https://www.netflix.com/watch/81000001";
 // The same page playing its video through its own Web Audio graph.
 const OWN_GRAPH = `${WATCH}?graph=page`;
+// The same page showing a picture under Netflix's controls instead of a sound.
+const PICTURE = `${WATCH}?picture`;
 const SAMPLE_RATE = 48_000;
 const AUDIO_SECONDS = 8;
 // The fixture's tone in each second of media time: 400 Hz, 600 Hz, … 1800 Hz.
@@ -112,11 +114,16 @@ const vtt = `WEBVTT\n\n1\n00:00:02.000 --> 00:00:03.600 position:50.00%,middle a
 // Like Netflix's, its session is named `watch-…`, says which movie it plays
 // and has its element inside the player; Netflix's player API lists after it
 // the next episode it prepares, whose element is outside the player and whose
-// calls are recorded as `background`.
+// calls are recorded as `background`. The <video> fills the player, as
+// Netflix's does.
 const page = `<!doctype html><meta charset="utf-8"><title>Netflix fixture</title>
 <style>body{margin:0;background:#000;color:#fff;font:40px sans-serif}
+video{position:absolute;left:0;top:0;width:100%;height:100%}
 .player-timedtext{position:absolute;left:0;right:0;top:300px;text-align:center}
-#motion{position:absolute;left:0;top:0;width:1200px;height:260px;display:block}</style>
+#motion{position:absolute;left:0;top:0;width:1200px;height:260px;display:block}
+.watch-video--bottom-controls-container,.evidence-overlay{position:absolute;background:#f0f;transition:opacity 2s}
+.watch-video--bottom-controls-container{left:0;right:0;bottom:0;height:120px}
+.evidence-overlay{left:300px;top:100px;width:400px;height:120px}</style>
 <div class="watch-video"><div data-uia="player" data-videoid="81000001"><video preload="auto"></video>
 <canvas id="motion" width="1200" height="260"></canvas>
 <div class="player-timedtext"><div class="player-timedtext-text-container"><span>朝ごはんを</span><br><span id="word">食べたかった</span></div></div></div></div>
@@ -143,7 +150,8 @@ if (new URLSearchParams(location.search).has("graph")) {
   graph.createMediaElementSource(video).connect(graph.destination);
 }
 const native = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
-const evidence = window.__fixture = { seeks: [], calls: [], background: [], directWrites: 0, profiles: null, frames: 0 };
+const evidence = window.__fixture = { seeks: [], calls: [], background: [], directWrites: 0, profiles: null, frames: 0,
+  previews: [] };
 // Every recorder frame the extension adds, which tab capture needs and the line audio does not.
 new MutationObserver(records => {
   for (const record of records) for (const node of record.addedNodes) if (node.nodeName === "IFRAME") evidence.frames++;
@@ -159,6 +167,17 @@ const player = {
   getCurrentTime() { return video.currentTime * 1000; },
   getMovieId: () => 81000001,
   getElement: () => video,
+  // Netflix's seek preview: a 160 × 120 green JPEG, which Netflix mining
+  // takes for a {screenshot} that comes out black.
+  async getTrickPlayFrame(ms) {
+    evidence.previews.push(ms);
+    const preview = Object.assign(document.createElement("canvas"), { width: 160, height: 120 });
+    const context = preview.getContext("2d");
+    context.fillStyle = "rgb(0, 200, 80)";
+    context.fillRect(0, 0, preview.width, preview.height);
+    const blob = await new Promise(done => preview.toBlob(done, "image/jpeg", 0.92));
+    return { image: await blob.arrayBuffer() };
+  },
 };
 const nextEpisode = {
   seek(ms) { evidence.background.push(["seek", ms]); },
@@ -179,8 +198,33 @@ video.addEventListener("loadeddata", () => {
   JSON.parse(${JSON.stringify(manifest)});
   evidence.ready = true;
 }, { once: true });
-// A blob is seekable; an intercepted response without range support is not.
-fetch("/fixture/line.wav").then(response => response.blob()).then(blob => { video.src = URL.createObjectURL(blob); });
+// With ?picture, the video shows a still 4:3 picture instead, which the
+// 1200 × 700 player pillarboxes, under Netflix's controls and paused-title
+// overlay, each fading as Netflix's do, on a page whose colour would show
+// beside the picture. Its colour is evidence.still, which can turn it black.
+if (new URLSearchParams(location.search).has("picture")) {
+  motion.style.display = "none";
+  document.body.style.background = "rgb(220, 0, 0)";
+  const box = document.querySelector("[data-uia=player]");
+  for (const name of ["watch-video--bottom-controls-container", "evidence-overlay"]) {
+    box.append(Object.assign(document.createElement("div"), { className: name }));
+  }
+  const still = Object.assign(document.createElement("canvas"), { width: 160, height: 120 });
+  evidence.still = "rgb(0, 200, 80)";
+  const fill = () => {
+    const context = still.getContext("2d");
+    context.fillStyle = evidence.still;
+    context.fillRect(0, 0, still.width, still.height);
+  };
+  fill();
+  setInterval(fill, 50);
+  // A stream's video shows its picture once it plays.
+  video.srcObject = still.captureStream();
+  video.play();
+} else {
+  // A blob is seekable; an intercepted response without range support is not.
+  fetch("/fixture/line.wav").then(response => response.blob()).then(blob => { video.src = URL.createObjectURL(blob); });
+}
 </script>`;
 
 // The reader's own world and the popup's Anki statuses, through CDP: Puppeteer
@@ -363,18 +407,19 @@ try {
     }
   }, readFileSync(resolve(root, "test/fixtures/hachidori-fixture.zip")).toString("base64"));
   console.log("fixture imported");
-  // The Basic note type's Back field template, written through the options queue.
-  const mapBack = back => settings.evaluate(async (ankiUrl, value) => {
+  // The Basic note type's Back field template, written through the options
+  // queue, with screenshots off unless `screenshot` is set.
+  const mapBack = (back, screenshot = false) => settings.evaluate(async (ankiUrl, value, captureScreenshot) => {
     const { options } = await chrome.storage.local.get("options");
     const reply = await chrome.runtime.sendMessage({ target: "hoshidicts-worker", type: "hd_options_write",
       baseRevision: options.revision, options: { hoverEnabled: true, lookupMode: "hover",
         // The same word is added again and again.
-        anki: { ...HDReaderOptions.DEFAULT_OPTIONS.anki, url: ankiUrl, model: "Basic", captureScreenshot: false,
+        anki: { ...HDReaderOptions.DEFAULT_OPTIONS.anki, url: ankiUrl, model: "Basic", captureScreenshot,
           duplicateBehavior: "new",
           fieldTemplates: { Front: { value: "{expression}", overwriteMode: "overwrite" },
             Back: { value, overwriteMode: "overwrite" } } } } });
     if (!reply.ok) throw new Error(reply.error);
-  }, `http://127.0.0.1:${anki.address().port}`, back);
+  }, `http://127.0.0.1:${anki.address().port}`, back, screenshot);
   await mapBack("{sentence}<br>{sentence-audio}");
   // The switch, through the options queue. The open Netflix page keeps its
   // scripts, which follow the switch once its reader has the new options. The
@@ -406,7 +451,7 @@ try {
     const url = request.url();
     // A locked-down page: no frames of its own, no capture features. The
     // extension's recorder frame and tab capture must still work.
-    if (url === WATCH || url === OWN_GRAPH) {
+    if (url === WATCH || url === OWN_GRAPH || url === PICTURE) {
       return request.respond({ contentType: "text/html; charset=utf-8", body: page, headers: {
         "Content-Security-Policy": "frame-src 'none'; child-src 'none'; object-src 'none'",
         "Permissions-Policy": "microphone=(), camera=(), display-capture=()" } });
@@ -428,22 +473,38 @@ try {
   const onWord = () => [box.x + 12, box.y + box.height / 2];
   const away = [1150, 30];
   // Hover the word until its popup is ready, then add with the popup's Alt+E keybind.
+  async function pressAdd() {
+    await tab.mouse.move(box.x + 4, box.y + box.height / 2);
+    await new Promise(done => setTimeout(done, 300));
+    await tab.mouse.move(...onWord());
+    await new Promise(done => setTimeout(done, 700));
+    await tab.keyboard.down("Alt");
+    await tab.keyboard.press("KeyE");
+    await tab.keyboard.up("Alt");
+  }
   async function addNote() {
     const added = notes.length;
     const deadline = Date.now() + 60_000;
     while (notes.length === added && Date.now() < deadline) {
-      await tab.mouse.move(box.x + 4, box.y + box.height / 2);
-      await new Promise(done => setTimeout(done, 300));
-      await tab.mouse.move(...onWord());
-      await new Promise(done => setTimeout(done, 700));
-      await tab.keyboard.down("Alt");
-      await tab.keyboard.press("KeyE");
-      await tab.keyboard.up("Alt");
+      await pressAdd();
       for (let wait = 0; wait < 20 && notes.length === added; wait++) await new Promise(done => setTimeout(done, 500));
     }
     if (notes.length === added) console.log("diagnostics:", JSON.stringify(await diagnose(tab)));
     assert.equal(notes.length, added + 1, `a note was added (${notes.length - added})`);
     return notes.at(-1);
+  }
+  // An Add Hachidori holds back: the popup says why, and no note is added.
+  async function heldBackNote(message) {
+    const added = notes.length;
+    const deadline = Date.now() + 60_000;
+    const asked = async () => (await readerState(tab)).statuses
+      .some(status => /^Could not add: Chrome has not let Hachidori record this tab yet\./u.test(status));
+    while (!(await asked()) && Date.now() < deadline) {
+      await pressAdd();
+      for (let wait = 0; wait < 20 && !(await asked()); wait++) await new Promise(done => setTimeout(done, 500));
+    }
+    assert.ok(await asked(), message);
+    assert.equal(notes.length, added, "no note was added");
   }
   // Chrome's own GIF decoder: the frame count, loop count and size, and how many
   // decoded frames differ, from the GIF the fake AnkiConnect stored.
@@ -474,22 +535,18 @@ try {
     return { ...decoded, kib: bytes.length / 1024 };
   }
 
-  // The note's WAV, decoded, must be the cue with its pads, with the
-  // fixture's tone for every second of media time the padded cue covers and
-  // no other: each audible window that holds no silence, away from a change of
-  // tone, holds its own second's tone, and each change lands within
-  // TOLERANCE_MS of its place. It must be audible throughout, except within
-  // TOLERANCE_MS of its ends, where a clip that is that late or early holds
-  // what played before or after the line.
-  function checkLineAudio(back, label) {
-    const filename = /\[sound:(hachidori-sentence-audio-[0-9a-f-]{36}\.wav)\]/u.exec(back)?.[1];
-    assert.ok(filename, `${label}: the note references the line's WAV: ${back}`);
-    const clip = Buffer.from(media.get(filename), "base64");
-    assert.equal(clip.toString("ascii", 0, 4), "RIFF");
-    assert.equal(clip.readUInt16LE(22), 1, `${label}: the WAV is mono`);
-    const rate = clip.readUInt32LE(24);
-    const samples = new Float32Array(clip.readUInt32LE(40) / 2);
-    for (let index = 0; index < samples.length; index++) samples[index] = clip.readInt16LE(44 + index * 2) / 0x8000;
+  // The note's MP3, decoded by Chrome, must be the cue with its pads (and the
+  // MP3's own delay and last frame), with the fixture's tone for every second
+  // of media time the padded cue covers and no other: each audible window
+  // that holds no silence, away from a change of tone, holds its own second's
+  // tone, and each change lands within TOLERANCE_MS of its place. It must be
+  // audible throughout, except within TOLERANCE_MS of its ends, where a clip
+  // that is that late or early holds what played before or after the line.
+  async function checkLineAudio(back, label) {
+    const filename = /\[sound:(hachidori-sentence-audio-[0-9a-f-]{36}\.mp3)\]/u.exec(back)?.[1];
+    assert.ok(filename, `${label}: the note references the line's MP3: ${back}`);
+    const { rate, mono, samples } = await decodeSentenceAudio(settings, media.get(filename));
+    assert.ok(mono, `${label}: the MP3 is mono`);
     const fromMs = CUE.startMs - PAD_MS;
     const toMs = CUE.endMs + PAD_MS;
     const durationMs = samples.length * 1000 / rate;
@@ -507,7 +564,8 @@ try {
       + `changes of tone at ${offsets.map(offset => (offset === null ? "none" : `${offset >= 0 ? "+" : ""}${offset} ms`)).join(", ")}; `
       + `quietest 20 ms inside at ${quietest.toFixed(3)} RMS; longest near-silent run ${longestGapMs.toFixed(1)} ms`
       + `${longestGapMs > 0 ? ` at media ${gapAtMs.toFixed(1)} ms` : ""}`);
-    assert.ok(Math.abs(durationMs - (toMs - fromMs)) <= 5, `${label}: the clip is the cue with its pads (${durationMs} ms)`);
+    assert.ok(durationMs >= toMs - fromMs - 5 && durationMs <= toMs - fromMs + MP3_SLACK_MS,
+      `${label}: the clip is the cue with its pads (${durationMs} ms)`);
     assert.ok(quietest > AUDIBLE_RMS, `${label}: no 20 ms of the clip is silent, away from its ends (${quietest})`);
     assert.deepEqual([...heard].sort(), [...expected].sort(), `${label}: the clip holds the tones of the padded cue's seconds and no other`);
     assert.deepEqual(misplaced.map(window => Math.round(window.centreMs)), [], `${label}: each second's tone is where it was played`);
@@ -624,7 +682,7 @@ try {
   start = await playback();
   note = await addNote();
   assert.match(note.fields.Back, /^朝ごはんを<b>食べたかった<\/b>/u, "the sentence is the whole cue");
-  checkLineAudio(note.fields.Back, "heard");
+  await checkLineAudio(note.fields.Back, "heard");
   after = await playback();
   assert.deepEqual(after.calls.slice(start.calls.length), [], "nothing replayed or played the line");
   assert.equal(after.seeks, start.seeks, "nothing seeked");
@@ -642,7 +700,7 @@ try {
   await tab.evaluate(() => document.querySelector("video").pause());
   start = await playback();
   note = await addNote();
-  checkLineAudio(note.fields.Back, "replayed");
+  await checkLineAudio(note.fields.Back, "replayed");
   after = await playback();
   assert.deepEqual(after.calls.slice(start.calls.length), ["play", "pause"], "the line was replayed once through the player");
   assert.deepEqual(after.seekTargets.slice(start.seeks), [CUE.startMs - PAD_MS, after.seekTargets.at(-1)],
@@ -663,7 +721,7 @@ try {
   const pausedAt = (await playback()).mediaMs;
   assert.ok(pausedAt > CUE.startMs - PAD_MS && pausedAt < CUE.endMs - 1000, `paused partway through the line (${pausedAt} ms)`);
   note = await addNote();
-  checkLineAudio(note.fields.Back, "played on");
+  await checkLineAudio(note.fields.Back, "played on");
   after = await playback();
   assert.deepEqual(after.calls.slice(start.calls.length), ["pause", "play", "pause"], "the rest of the line played once");
   assert.equal(after.seeks, start.seeks, "nothing seeked");
@@ -672,35 +730,28 @@ try {
   await tab.mouse.move(...away);
   await waitForCalls(start, 4, false, "leaving plays the video on from the line's end");
 
-  // With {gif} mapped too, tab capture needs the grant: the GIF says so, and
-  // the sentence audio of the line just heard is still attached.
+  // With {gif} mapped too, tab capture needs the grant: no note is added, and
+  // the popup asks for the toolbar button.
   await mapBack("{sentence}<br>{sentence-audio}<br>{gif}");
   start = await standAt(CUE.endMs + PAD_MS + 50);
-  note = await addNote();
-  checkLineAudio(note.fields.Back, "heard, with a GIF but no grant");
-  assert.doesNotMatch(note.fields.Back, /hachidori-gif-/u, "no GIF without the grant");
-  await waitForStatus(/GIF: Chrome has not let Hachidori record this tab yet\. Click Hachidori's toolbar button/u,
-    "the note says the GIF needs the toolbar button");
+  await heldBackNote("a note whose GIF needs the grant asks for the toolbar button");
   after = await playback();
   assert.deepEqual(after.calls.slice(start.calls.length), [], "nothing was replayed without the grant");
 
   // When the page's own Web Audio graph has the video, Hachidori cannot keep
   // its sound, and sentence audio falls back to recording the tab while the
   // line replays, as every Netflix note did before #545. That needs the grant:
-  // without it the note says so, and nothing is replayed.
+  // without it no note is added, and nothing is replayed.
   await mapBack("{sentence}<br>{sentence-audio}");
   await leaveLine();
   await tab.goto(OWN_GRAPH);
   await tab.waitForFunction(() => window.__fixture?.ready === true);
   box = await (await tab.$("#word")).boundingBox();
   start = await standAt(3500);
-  note = await addNote();
-  assert.doesNotMatch(note.fields.Back, /\[sound:/u, "without the grant, tab capture records nothing");
-  await waitForStatus(/Sentence audio: Chrome has not let Hachidori record this tab yet\. Click Hachidori's toolbar button/u,
-    "a line Hachidori cannot keep says sentence audio needs the toolbar button");
+  await heldBackNote("a line Hachidori cannot keep asks for the toolbar button");
   after = await playback();
   assert.deepEqual(after.calls.slice(start.calls.length), [], "nothing was replayed without the grant");
-  console.log("without a capture grant: heard, replayed and played-on lines recorded; tab capture asks for the toolbar button");
+  console.log("without a capture grant: heard, replayed and played-on lines recorded; a note that needs tab capture waits for the toolbar button");
 
   // A click on Hachidori's toolbar button in the watch tab. CDP runs the
   // action as a click does, granting tab capture on the window's active tab,
@@ -729,7 +780,7 @@ try {
   // viewer's state is restored.
   start = await standAt(3500, 1.25);
   note = await addNote();
-  checkLineAudio(note.fields.Back, "recorded from the tab");
+  await checkLineAudio(note.fields.Back, "recorded from the tab");
   after = await playback();
   assert.deepEqual(after.calls.slice(start.calls.length), ["play while recording", "pause"],
     "the line was replayed once through the player while the recorder ran");
@@ -748,14 +799,14 @@ try {
   box = await (await tab.$("#word")).boundingBox();
 
   // A line never heard at 1× ({gif} mapped): one replay records the GIF with
-  // tab capture, and the line audio keeps that replay's sound for the WAV.
+  // tab capture, and the line audio keeps that replay's sound for the MP3.
   await setSwitch(false);
   await setSwitch(true);
   start = await standAt(3500, 1.25);
   note = await addNote();
   if (!/\[sound:/u.test(note.fields.Back)) console.log("diagnostics:", JSON.stringify(await diagnose(tab)));
   assert.match(note.fields.Back, /^朝ごはんを<b>食べたかった<\/b>/u, "the sentence is the whole cue");
-  checkLineAudio(note.fields.Back, "replayed for its GIF");
+  await checkLineAudio(note.fields.Back, "replayed for its GIF");
   // The {gif} field holds the line's animated GIF: Chrome decodes it into more
   // than one distinct frame, from the moving band the fixture painted while the
   // line played, looping forever and at most 480 px wide.
@@ -825,6 +876,56 @@ try {
   const second = await decodeGif(onlyGif);
   assert.ok(second.frames > 1 && second.distinct > 1, `the {gif}-only GIF decodes into distinct frames: ${JSON.stringify(second)}`);
 
+  // A subtitle note's screenshot is of the video alone: the picture the player
+  // pillarboxes, without the page beside it, Netflix's subtitles, controls or
+  // paused-title overlay (which would have taken two seconds to fade), or the
+  // popup. A picture that comes out black is Netflix's seek preview instead.
+  // Each is decoded in an extension page from what Anki received.
+  await mapBack("{screenshot}", true);
+  await leaveLine();
+  await tab.goto(PICTURE);
+  await tab.waitForFunction(() => window.__fixture?.ready === true);
+  box = await (await tab.$("#word")).boundingBox();
+  const screenshotNote = async () => {
+    const added = await addNote();
+    const shot = /^<img src="(hachidori-screenshot-[0-9a-f-]{36}\.jpg)">$/u.exec(added.fields.Back)?.[1];
+    assert.ok(shot, `the note holds the screenshot alone: ${added.fields.Back}`);
+    const picture = await settings.evaluate(async base64 => {
+      const bitmap = await createImageBitmap(await (await fetch(`data:image/jpeg;base64,${base64}`)).blob());
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const context = canvas.getContext("2d");
+      context.drawImage(bitmap, 0, 0);
+      // Inside its edges, where the crop's whole pixels meet the picture's.
+      const edge = 3, width = bitmap.width - 2 * edge, height = bitmap.height - 2 * edge;
+      const pixels = context.getImageData(edge, edge, width, height).data;
+      let green = 0;
+      for (let index = 0; index < pixels.length; index += 4) {
+        if (pixels[index] < 60 && pixels[index + 1] > 160 && pixels[index + 2] > 40 && pixels[index + 2] < 120) green++;
+      }
+      return { width: bitmap.width, height: bitmap.height, green: green / (width * height) };
+    }, media.get(shot));
+    return { ...picture, previews: (await tab.evaluate(() => window.__fixture.previews)).length };
+  };
+  const picture = await screenshotNote();
+  console.log(`screenshot ${picture.width}×${picture.height}, ${(picture.green * 100).toFixed(2)}% the video's green`);
+  // The 1200 × 700 player shows the 160 × 120 picture 933⅓ px wide in its middle.
+  assert.ok(Math.abs(picture.width - 700 * 4 / 3) <= 2 && picture.height === 700 && picture.previews === 0,
+    `the screenshot is the video's picture: ${JSON.stringify(picture)}`);
+  assert.ok(picture.green > 0.995, `nothing covers the video's picture: ${JSON.stringify(picture)}`);
+  await leaveLine();
+  await tab.evaluate(() => { window.__fixture.still = "rgb(0, 0, 0)"; });
+  await new Promise(done => setTimeout(done, 500));
+  const preview = await screenshotNote();
+  console.log(`black video: screenshot ${preview.width}×${preview.height}, ${(preview.green * 100).toFixed(2)}% the preview's green`);
+  // The fixture's seek preview is a 160 × 120 green JPEG.
+  assert.ok(preview.width === 160 && preview.height === 120 && preview.previews === 1,
+    `a black picture gives way to the player's seek preview: ${JSON.stringify(preview)}`);
+  assert.ok(preview.green > 0.995, `nothing covers the preview: ${JSON.stringify(preview)}`);
+  await leaveLine();
+  await tab.goto(WATCH);
+  await tab.waitForFunction(() => window.__fixture?.ready === true);
+  box = await (await tab.$("#word")).boundingBox();
+
   // Switched off, the page that still has the scripts pauses nothing.
   await setSwitch(false);
   start = await playFrom(CUE.startMs + 200);
@@ -839,8 +940,9 @@ try {
   console.log(`Netflix mining fixture: ${notes.length} notes; a page open before the switch went on got the scripts, `
     + "paused and resumed, and said to reload; without a capture grant, line audio heard, replayed and played on, "
     + "tab capture asking for the toolbar button; after the click, a line recorded from the tab, a GIF and its line "
-    + "audio from one replay, a {gif}-only note; each WAV the cue's seconds' tones; playback restored, hover pause and "
-    + "resume through the watch session only, no play while recording — passed");
+    + "audio from one replay, a {gif}-only note, a screenshot of the video alone and the seek preview in place of a "
+    + "black one; each MP3 the cue's seconds' tones; "
+    + "playback restored, hover pause and resume through the watch session only, no play while recording — passed");
 } finally {
   await browser?.close();
   anki.close();

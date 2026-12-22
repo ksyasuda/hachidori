@@ -27,6 +27,53 @@ async function popupVisibilityCase() {
   }
 }
 
+// A new lookup draws its first reply's result, then the whole list in its
+// place once that has painted; an exact lookup asks for the whole list at once, and
+// a reply for a lookup the reader left is dropped (#811).
+async function progressiveLookupCase() {
+  const harness = await createHarness();
+  try {
+    const head = harness.term(harness.candidate.query);
+    const whole = [head, harness.term("other")];
+    const lookup = harness.driver.runLookup(harness.candidate);
+    const first = harness.take("hd_lookup");
+    harness.reply(first, { dictionaryCount: 1, results: [head], partial: true });
+    await lookup;
+    const firstRender = harness.render();
+    const rest = harness.take("hd_lookup");
+    harness.reply(rest, { dictionaryCount: 1, results: whole });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const wholeRender = harness.render();
+
+    const exact = harness.driver.runLookup({ ...harness.candidate, linkAnchor: true });
+    const exactRequest = harness.take("hd_lookup");
+    harness.reply(exactRequest, { dictionaryCount: 1, results: [head] });
+    await exact;
+    const exactWhole = exactRequest.request.firstResults === undefined && harness.take("hd_lookup") === null;
+
+    const stale = harness.driver.runLookup(harness.candidate);
+    harness.reply(harness.take("hd_lookup"), { dictionaryCount: 1, results: [head], partial: true });
+    await stale;
+    const staleRest = harness.take("hd_lookup");
+    const next = harness.driver.runLookup(harness.candidate);
+    harness.reply(staleRest, { dictionaryCount: 1, results: whole });
+    harness.reply(harness.take("hd_lookup"), { dictionaryCount: 1, results: [head] });
+    await next;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return {
+      "a new lookup asks first for the result its popup draws at once": first.request.firstResults === 1
+        && firstRender?.kind === "terms" && firstRender.results.length === 1,
+      "the whole list replaces the first reply's view as a replay": rest?.request.firstResults === undefined
+        && wholeRender.results.length === 2 && wholeRender.context.preserveViewControls === true,
+      "an exact lookup asks for the whole list at once": exactWhole,
+      "the rest of a lookup the reader left never repaints": harness.render().results.length === 1
+        && harness.take("hd_lookup") === null,
+    };
+  } finally {
+    harness.close();
+  }
+}
+
 async function kanjiNavigationCase() {
   const outcomes = {};
   const harness = await createHarness({ title: "Generic", kind: "kanji" });
@@ -424,30 +471,35 @@ describe("content script: popup", () => {
     const result = await contentNoteStage({ isolation: async () => {
       const cases = [
         ["normal popups keep their styles in a closed shadow root and never ask for another", "", false],
-        ["saved Custom JavaScript reaches the popup through the closed root its bridge attached", "document.body.dataset.custom = 'yes';", true],
-        ["saved Custom JavaScript where user scripts do not run still gets a closed root", "document.body.dataset.custom = 'yes';", false],
+        ["a user script's JavaScript reaches the popup through the closed root its bridge attached", "document.body.dataset.custom = 'yes';", true],
+        ["a user script's JavaScript where user scripts do not run still gets a closed root", "document.body.dataset.custom = 'yes';", false],
+        ["a switched-off user script asks for no root", "off", true],
       ];
+      // One package with this JavaScript; "off" is a switched-off package.
+      const scriptOptions = code => ({ userScripts: code === "" ? [] : [{ id: "smoke", name: "Smoke", enabled: code !== "off",
+        javascript: code === "off" ? "document.body.dataset.custom = 'off';" : code, css: "" }] });
       const outcomes = {};
-      for (const [name, customPopupJavascript, userScripts] of cases) {
-        const harness = await createHarness(null, { options: { customPopupJavascript }, userScripts });
+      for (const [name, code, userScripts] of cases) {
+        const harness = await createHarness(null, { options: scriptOptions(code), userScripts });
         try {
           const root = harness.popup.getRootNode();
           // With the bridge loaded, root.host.shadowRoot is what Custom JavaScript sees.
-          outcomes[name] = root.mode === "closed" && root.host.shadowRoot === (userScripts ? root : null)
-            && harness.rootRequests === (customPopupJavascript === "" ? 0 : 1);
+          const asks = code !== "" && code !== "off";
+          outcomes[name] = root.mode === "closed" && root.host.shadowRoot === (userScripts && asks ? root : null)
+            && harness.rootRequests === (asks ? 1 : 0);
         } finally { harness.close(); }
       }
-      // The search page's frame runs the saved script in the reader's own world
-      // (#644), so there the root is open while Custom JavaScript is saved.
-      // Other extension pages, where no user script runs, keep it closed.
-      for (const [name, customPopupJavascript, page, mode] of [
-        ["the search page's frame gives saved Custom JavaScript an open root without asking a bridge",
+      // The search page's frame runs user scripts in the reader's own world
+      // (#644), so there the root is open while one has JavaScript. Other
+      // extension pages, where no user script runs, keep it closed.
+      for (const [name, code, page, mode] of [
+        ["the search page's frame gives a user script's JavaScript an open root without asking a bridge",
           "document.body.dataset.custom = 'yes';", "search-frame.html", "open"],
-        ["the search page's frame keeps a closed root while no Custom JavaScript is saved", "", "search-frame.html", "closed"],
-        ["the startup page keeps a closed root while Custom JavaScript is saved", "document.body.dataset.custom = 'yes';",
+        ["the search page's frame keeps a closed root while no user script has JavaScript", "", "search-frame.html", "closed"],
+        ["the startup page keeps a closed root while a user script has JavaScript", "document.body.dataset.custom = 'yes';",
           "startup.html", "closed"],
       ]) {
-        const harness = await createHarness(null, { options: { customPopupJavascript },
+        const harness = await createHarness(null, { options: scriptOptions(code),
           url: `chrome-extension://hachidoricontnotesmoke/${page}` });
         try {
           const root = harness.popup.getRootNode();
@@ -457,7 +509,7 @@ describe("content script: popup", () => {
       }
       // A first lookup can start before the stored options arrive (the CI race
       // in #651). The host waits for them, so it still takes the bridge's root.
-      const early = await createHarness(null, { options: { customPopupJavascript: "document.body.dataset.custom = 'yes';" },
+      const early = await createHarness(null, { options: scriptOptions("document.body.dataset.custom = 'yes';"),
         userScripts: true, deferInitialStorage: true, prebuildUi: false });
       try {
         const lookup = early.driver.runLookup(early.candidate);
@@ -523,6 +575,10 @@ describe("content script: popup", () => {
       noteContent?.renderFailure === true,
       JSON.stringify(noteContent?.renderFailure),
     );
+  });
+
+  test("progressive lookups", async () => {
+    for (const [name, passed] of Object.entries(await progressiveLookupCase())) check(name, passed, String(passed));
   });
 
   test("lookup failures", async () => {

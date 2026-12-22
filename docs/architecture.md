@@ -7,16 +7,20 @@ frame; [Firefox](firefox.md) describes what differs.
 
 The reader popup uses a closed shadow root, so neither page scripts nor
 extensions such as Dark Reader (or a site's own dark theme built on its
-library) can rewrite its palette, dictionary styles or Custom CSS. Saved
-**Design → Custom JavaScript** still reaches the popup through `host.shadowRoot`.
-The service worker registers `custom-javascript-bridge.js` ahead of that code
-in the same user-script world. When the reader builds its host it dispatches
+library) can rewrite its palette, dictionary styles or Custom CSS. The
+JavaScript of **Advanced → User scripts** ([user scripts](user-scripts.md))
+still reaches the popup through `host.shadowRoot`. The service worker registers
+`custom-javascript-bridge.js` ahead of that code in the same user-script world. When the reader builds its host it dispatches
 `hachidori-popup-root` on it, the bridge attaches the closed root from that
 world and returns it to those scripts alone, and the reader reads it back with
 `chrome.dom.openOrClosedShadowRoot` (Chrome) or `openOrClosedShadowRoot`
 (Firefox). Where user scripts do not run (Chrome's Allow User Scripts switch
 is off, Firefox has not granted them, in frames and on extension pages) the
-reader attaches the closed root itself. The host waits for the reader's first
+reader attaches the closed root itself. An [overlay](overlay-mode.md) host has
+neither the user-script API nor `chrome.dom`: each page's reader asks the
+worker as it starts, the worker runs the scripts in that document's own world
+without the bridge, and the reader attaches an open root while a switched-on
+user script has JavaScript. The host waits for the reader's first
 read of the stored options, so a lookup that starts before them still gets the
 right root. A script added or changed runs from the reading page's next load.
 If a lookup builds the popup before the page's user scripts have run, the
@@ -24,8 +28,8 @@ reader attaches its own closed root, and saved scripts cannot reach that popup
 until the page loads again. The Design preview remains open inside its
 extension page. The [search page](#search-page) runs the same script in its
 sandboxed frame, in the reader's own world, where nothing but the extension
-can reach the popup, so the reader there attaches an open root while Custom
-JavaScript is saved.
+can reach the popup, so the reader there attaches an open root while a
+switched-on user script has JavaScript.
 
 ## Runtime layout
 
@@ -76,7 +80,9 @@ service and duplicate index; `background-anki.js` the Anki routes
 (`handleAnkiRequest`), screenshots and word status; `background-backup.js`
 backups, `relayEngineRequest` and the alarm handler; `background-updates.js`
 managed updates (`handleUpdatesRequest`); `background-sharing.js` the sharing
-host and client; and `background-netflix.js` Netflix capture and line audio.
+host and client; `background-video.js` the capture and line audio Netflix,
+YouTube and Crunchyroll mining share, with `background-netflix.js`,
+`background-youtube.js` and `background-crunchyroll.js` naming each site.
 
 ## Primary engine path
 
@@ -112,7 +118,7 @@ archive, source-document, or background-storage-queue limit.
 
 ## Compatibility path
 
-If shared Wasm memory and workers are available but direct OPFS is not, `offscreen.js` starts `engine-worker-idbfs.js`: the same pthread engine on the classic Emscripten FS with IDBFS mounted at `/dicts`. Electron (the GameSentenceMiner host) is the known case: it exposes cross-origin isolation and shared memory but refuses OPFS sync access handles to `chrome-extension://` origins. Imports keep the bounded eight-thread worker group (Jitendex imports in about 1.6 s instead of 3.9 s single-threaded), and the offscreen document's own thread stays free for audio and Anki work during an import. `hd_status` reports `threaded: true` and `storageBackend: "idbfs"`.
+If shared Wasm memory and workers are available but direct OPFS is not, `offscreen.js` starts `engine-worker-idbfs.js`: the same pthread engine on the classic Emscripten FS with IDBFS mounted at `/dicts`. Electron (the GameSentenceMiner host) is the known case: it exposes cross-origin isolation and shared memory but refuses OPFS sync access handles to `chrome-extension://` origins. Imports keep the bounded eight-thread worker group (Jitendex imports in about 1.6 s instead of 3.9 s single-threaded), and the offscreen document's own thread stays free for audio and Anki work during an import. `hd_status` reports `threaded: true` and `storageBackend: "idbfs"`. Only the capability probe's own answer selects this path: a probe that is merely slow, as after a browser crash, is logged and waited for, because an IDBFS engine cannot see dictionaries committed to OPFS (#791).
 
 If shared Wasm memory is unavailable (no cross-origin isolation) but workers are, `offscreen.js` starts `engine-worker-local.js`: the single-thread WebAssembly module in a dedicated worker, through the same `engine-worker-runtime.js` bridge as the pthread workers. Lookups and imports then run off the offscreen document's thread, and the worker can read IndexedDB Blob records by range with `FileReaderSync` (see [memory.md](memory.md)). Low memory mode does not apply to it, so it is never recycled. Only a host without workers loads the single-thread module in the document itself. Either way the build mounts IDBFS at `/dicts`, restores it before opening dictionaries, and synchronizes generated files after a successful import.
 
@@ -166,7 +172,7 @@ quota failures, and the failed import report carries the same error as the reply
 A memory failure gets one reduced-memory retry after the failed transaction has
 rolled back. Direct OPFS starts a fresh import worker with one importer thread
 and stages the archive and any MDD resources on disk in its new, uncommitted
-generation instead of keeping the input file in MEMFS as well as its mapping.
+generation instead of keeping the input file in MEMFS.
 Transferred bytes are read again before the retry and their length is checked;
 the normal metadata review and commit revalidation still apply. The IDBFS path
 reuses its intact input bytes and retries single-threaded. Failed rollback and
@@ -746,6 +752,24 @@ with No key and Child popups set to hold it, only a press over a popup is a
 scan press, and page presses keep their ordinary meaning. Otherwise No key and
 keyboard keys are unchanged, including a middle press closing the popup.
 
+A phone has no hover and no key to hold, so a finger's tap is its own
+activation (#782), as in Yomitan. Whatever the lookup mode, key and Hover scan
+delay say, a tap on a word looks it up at once, a tap on the word already shown
+keeps its popup, and a tap on anything else dismisses the popups as a click
+does; a tap on a word in a popup's definitions opens its child as Child popups
+→ Click does. A tap is a primary touch pointer released within 10 pixels on
+screen of where it went down, with no second finger and no `pointercancel` (the
+browser taking the touch to scroll or zoom). The distance is CSS pixels times
+the pinch-zoom scale: a phone shows a page with no viewport tag zoomed out, and
+there a finger's few pixels of wobble span many CSS pixels (#809). The reader
+takes it from `pointerup`, which arrives even on pages that cancel their touch
+events. The mouse events and click a browser derives from the tap come after it
+and would cancel the lookup as a press on text and dismiss it as a click, so the page's mouse
+handlers ignore input while the latest pointer is a finger; a mouse's next
+`pointermove` gives them back. A tap in a text field focuses it for typing and
+looks nothing up. A long press still selects text natively: a press that leaves
+a new selection is not a tap, and the selection lookup takes it from there.
+
 Pointer movement is coalesced into one scan on the next timer turn at the
 pointer's latest position. **Hover scan delay** (`scanDelayMs`, 0–5,000 ms)
 is an opening delay for lookups that need no key: with No key, a word is
@@ -890,7 +914,7 @@ Alt+ArrowDown keeps moving between entries; here an auto-repeat runs only the
 entry and dictionary moves, and every other action still ignores it.
 
 A wheel step over a popup is matched the same way, with its vertical direction
-as the key, and acts on that popup rather than the deepest one, as Yomitan's
+as the key (including Chromium’s horizontal Shift+wheel events), and acts on that popup rather than the deepest one, as Yomitan's
 per-popup wheel handler does; wheel steps over the page stay with the page. One
 notch presses the binding once, whatever its delta. A touchpad sends many small
 steps instead, so steps in one direction with the same modifiers, each under
@@ -917,7 +941,13 @@ and changes through navigation or a click on an entry. It also changes when
 scrolling changes the result the popup's header shows (below). Navigation reveals
 later entries through the existing Show more control. Entry navigation scrolls the
 target's own header just under the popup's header. Dictionary navigation moves
-from the most visible glossary card to the nearest card from another dictionary.
+from the leading visible glossary card to the next or previous card from another
+dictionary. It retains the last destination while the scroll position is unchanged,
+so short cards remain reachable at the bottom of the pane. A manual scroll,
+entry move, or click resets that destination; scrolling away from the clicked
+entry recovers from the visible cards.
+![Dictionary navigation through short cards at the scroll limit](assets/issue-753-navigation-B.png)
+
 Add note, View notes and Back click the current entry's existing buttons, so
 duplicate and disabled behavior is unchanged. Forward reopens the view the last
 Back left ([clicked-kanji navigation](#clicked-kanji-navigation-and-back)).
@@ -953,7 +983,7 @@ has Add and Reset keybinds to defaults.
 Yomitan's native browser shortcuts are manifest `commands` for the features
 Hachidori has:
 
-- Turn Japanese lookups on or off, suggested as Alt+Delete like Yomitan's
+- Turn lookups on or off, suggested as Alt+Delete like Yomitan's
   Toggle text scanning.
 - Open Hachidori settings, unassigned.
 - Yomitan's three ways to open the [search page](#search-page): in a new tab,
@@ -1001,7 +1031,10 @@ because the issue's owner asked for it there. As Yomitan's backend does
 (`_onCommandOpenSearchPage`, `_onCommandOpenSearchPageCurrentTab` and
 `_getOrCreateSearchPopup`), a search page that is already open comes to the
 front instead of a second one opening: the new-tab and current-tab ways take
-any open search page, the popup window only one in a popup window.
+any open search page, the popup window only one in a popup window. The page
+brought forward focuses its box and selects the box's text, so the next
+keystroke replaces the last query (#768): `search-window.js` sends it the
+page's tab id, which `search-shell.js` hands its frame as an Escape.
 `search-window.js` holds this for the worker's shortcuts and the menu, and
 finds the open pages with `runtime.getContexts` because tabs hide extension
 URLs. The popup window is 600 × 640 by default, larger than Yomitan's
@@ -1057,6 +1090,21 @@ that travels 3 pixels or more, or that leaves a selection, is a copy and looks
 nothing up; links, buttons and disclosures in the results keep their own click;
 a Note being written or saved keeps the result; and a click on the word
 already shown looks nothing up again. A **Toggle option** keybind can switch it.
+
+**Romaji.** **Settings → Reading → Search page → Convert romaji to kana**
+(`searchRomajiConversion`, #769) is on by default, as Yomitan's
+`general.enableWanakana` is. While the search page reads Japanese, Latin
+letters typed or pasted into the box become hiragana as they go in, and
+capitals katakana: `taberu` shows たべる, and Enter searches it. The
+conversion is Yomitan's own (`ext/js/language/ja/japanese-wanakana.js` and the
+files it imports, unchanged in `extension/vendor/yomitan/language/`), with
+its table after Mozc's: doubled consonants make っ, and an `n` or `ny` just
+before the caret waits for the next letter, so `nn` or `n'` make ん before a
+vowel, and a search turns an `n` still waiting into ん. An input method's
+composition is its own, and is not converted. Lines walked from the history,
+the Clipboard monitor's text and a paste outside the box are searched as they
+are. In another language the box keeps Latin letters as typed, and so does a
+Japanese box with the option off.
 
 **Dismissal.** The docked result is the page's content rather than a popup over
 a word, so what would close a popup closes only the child popups opened from
@@ -1143,22 +1191,23 @@ choice and keep focus. Yomitan's profile switch chooses a whole profile;
 Hachidori has no profiles until the multi-language work adds them (#640), which
 leaves profile switching to it.
 
-**Custom JavaScript.** **Design → Custom JavaScript** runs on the search page
-as it does on web pages (#644). Chrome and Firefox run no user script in an
+**User scripts.** The JavaScript of **Advanced → User scripts** runs on the
+search page as it does on web pages (#644). Chrome and Firefox run no user script in an
 extension page: `userScripts.register` refuses a `chrome-extension:` match
 pattern, `userScripts.execute` and `scripting.executeScript` cannot access the
 page, and an extension page's policy forbids running a string as code. So
 `search.html` holds the page itself, `search-frame.html`, in a sandboxed frame
 (`manifest.json` → `sandbox`), whose policy allows `eval` and still refuses
-inline script. Once the reader is ready, the frame runs the script the worker
-registered for web pages (`custom-javascript.js`), so the script runs only
-where it runs on web pages: once Chrome's **Allow User Scripts** or Firefox's
+inline script. Once the reader is ready, the frame runs each source the worker
+registered for web pages (`custom-javascript.js`), in order and each in its own
+`try`, so the scripts run only where they run on web pages: once Chrome's **Allow User Scripts** or Firefox's
 `userScripts` permission is on. It shares the frame's document with the
 reader and reaches the docked result through `host.shadowRoot`, as on a web
 page; unlike a user script in its own world, it also shares the reader's
 JavaScript globals. There is no `custom-javascript-bridge.js` in the frame:
-nothing but the extension reaches its pages, so while Custom JavaScript is
-saved the reader in `search-frame.html` attaches an open root itself.
+nothing but the extension reaches its pages, so while a switched-on user
+script has JavaScript the reader in `search-frame.html` attaches an open root
+itself.
 
 A sandboxed frame has no extension APIs, so `search-shell.js` in `search.html`
 answers for it over one `MessagePort`: `search-bridge.js` makes the channel and
@@ -1206,15 +1255,17 @@ backup. [Search history](search-history.md) has the details.
 Not ported: Yomitan's background clipboard monitor, which opens the search
 page when text is copied; its clipboard search mode (Update query only) and
 the setting for the maximum clipboard search length; profiles, and so the
-profile switch (#640);
-automatic kana conversion; the query parser's word
+profile switch (#640); the query parser's word
 segmentation and readings; going back and forward between searches in the
 browser's history; the popup window's position and state settings;
 Shift-, Ctrl- and middle-clicks on the menu's Search; and focusing the results
 after a search, which lets PageDown scroll them. Here focus goes to the
 searched text, whose arrow keys move its cursor, so a typed character still
 goes into the box; Alt+ArrowUp and Alt+ArrowDown move between the result's
-entries and Tab reaches its controls.
+entries and Tab reaches its controls. Tab past the last of them, or from the
+searched text when the result has none, comes back to the box and selects its
+text instead of leaving the page (#768): the frame's last Tab stop hands focus
+straight on. Shift+Tab keeps its order.
 
 ![The search page with a real result, the toolbar menu and the popup window](assets/search-page.png)
 
@@ -1234,10 +1285,11 @@ Scans shorter than eight code points never extend, so a clicked-kanji lookup
 stays one character.
 
 Google Docs paints its pages to `<canvas>`, so no caret API finds text there.
-While the experimental **Google Docs** flag (`options.experimental.googleDocs`)
-is on, the service worker registers `google-docs-flag.js` through
-`chrome.scripting` as a `document_start`, main-world content script on
-`*://docs.google.com/*` (and unregisters it when the flag goes off). The script
+While Settings → Reading → Scanning → **Look up words in Google Docs**
+(`options.googleDocs`, on by default) is on, the service worker registers
+`google-docs-flag.js` through `chrome.scripting` as a `document_start`,
+main-world content script on `*://docs.google.com/*` (and unregisters it when
+the switch goes off). The script
 sets `window._docs_annotate_canvas_by_ext` to the allow-listed ID Yomitan uses,
 which makes Docs also draw an SVG annotation layer: one
 `.kix-canvas-tile-content svg>g>rect` per run of text, carrying the run in
@@ -1250,11 +1302,11 @@ glyph offset from the imposter's client rects, and hands the imposter's text
 node to the ordinary scan and sentence pipeline with the imposter as the sole
 source. One imposter is kept per hovered rect so repeated moves share the
 pending lookup and the popup stays anchored; hovering another rect replaces it,
-and turning the flag off or tearing the reader down removes it and the probe
+and turning the switch off or tearing the reader down removes it and the probe
 stylesheet. The sentence is therefore the hovered run, the highlight is drawn
-on the invisible imposter, and Google may change the mechanism without notice,
-which is why the feature is experimental. With the flag off, or on any other
-host, nothing is injected and scanning is unchanged.
+on the invisible imposter, and Google may change the mechanism without notice.
+With the switch off, or on any other host, nothing is injected and scanning is
+unchanged.
 
 Pointer scanning first requires the caret's complete Unicode character rectangle
 to contain the pointer, with two CSS pixels of tolerance. The hit-tested page
@@ -1262,6 +1314,16 @@ element must contain that text node, so padded tiles and unrelated elements
 covering text cannot trigger distant lookups. This applies equally to horizontal
 and vertical text; exact selections and the reader's boxed-glyph drag keep their
 own selection rules.
+
+Where a line holds both directions, Chrome's caret hit test answers the outer
+half of the glyph at either end of a run with the run's other end: on a
+right-to-left page, the left half of the first glyph of a run of Japanese gives
+the caret after the run's last glyph. When the caret's glyph misses the pointer
+and the hit-tested element's block is right-to-left, the reader bisects that
+element's own text nodes for the glyph under the pointer, as the paths below
+do, under the same two-pixel rule. Left-to-right blocks skip the search, so a
+right-to-left run in one, such as an Arabic word in English, still misses at
+its ends.
 
 Netflix lays its player's controls over the subtitles, where the hit test finds
 the controls instead of the line. On `www.netflix.com`, where the hit test finds
@@ -1272,7 +1334,19 @@ node's client rects as the Google Docs path does, and scans from that glyph. As
 anywhere, the glyph must contain the pointer within two CSS pixels. The
 player's own text, a menu over a line included, is hit-tested first as on any
 other page. A line is found the same way when Netflix's subtitle layer takes no
-pointer events.
+pointer events. With YouTube mining on, the reader does the same on
+`www.youtube.com` for YouTube's captions (each `#movie_player
+.ytp-caption-window-container .caption-window`): when the controls auto-hide, a
+caption drops into the box of the invisible control bar, which still takes the
+hit test, and the miniplayer's scrim covers its caption while the pointer is
+over it. The bar's own text, its time display and chapter title, takes the hit
+test over a caption too, while the bar is hidden and still as a move onto the
+caption brings it back, so a caption glyph under the pointer outranks text in
+the bar (`#movie_player .ytp-chrome-bottom`), which is looked up only where no
+caption glyph is; YouTube shows no caption over the bar otherwise. A caption
+window whose text has no client rect near the pointer is not walked: its own
+box can be smaller than its text. With the switch off, YouTube is scanned as
+any page.
 
 An `<input>` of type `text` or `search` (Chrome reports a missing or unknown
 type as `text`) or a `<textarea>` keeps its value in user-agent shadow DOM that
@@ -1413,10 +1487,29 @@ Visibility checks distinguish hidden subtrees (`display:none`) from inherited
 
 ## Frequency ranking controls
 
+Bee's Ultimate Kanji Dictionary publishes its rich character cards and character
+ranks in term banks. Ordinary `hd_lookup` replies exclude that dictionary's
+character-frequency group (#724), so word frequency tags, averages and mined
+frequency fields use word ranks. The explicit `hd_lookup_dictionary` route used
+for clicked-kanji cards retains the group. The correction uses the canonical
+dictionary title, so display aliases do not change it, and applies immediately
+to installed archives without reimporting them. Native `kanji_meta_bank` ranks
+already stay in native kanji lookups in the engine.
+
 The generated Yomitan index's optional `frequencyMode` survives package metadata,
 Settings presentation writes, reimports and reload reconciliation. Existing
 packages recover it from their committed generation's index without a new schema
 or WebAssembly build.
+
+A list can declare `occurrence-based` and still hold ranks: some lists from
+yomitanfrequencies.org do (#684). After the native import, `frequency-mode.js`
+reads such an archive's freq rows. In an occurrence count, words seen once are a
+large share of the list (Zipf's law); in a rank list only the top word, with its
+few readings, has 1. So when the smallest value is 1 and at most 1% of the rows
+have it, the generation's `index.json` is rewritten as `rank-based`, and its
+averages and Auto direction treat it as a rank list. Only declared occurrence
+lists are read; an installed package keeps its mode until it is reimported or
+updated.
 
 Selecting one enabled frequency dictionary saves its title and inferred direction
 in one existing options patch: `rank-based` selects ascending and
@@ -1546,7 +1639,34 @@ Yomitan's defaults (text and position on, graph off); a hidden notation is not
 built. A string pattern such as `"LHL"`, which hoshidicts delivers beside a
 placeholder position of 0, is read with Yomitan's `isMoraPitchHigh` and
 `getDownstepPositions`, so it shows `[2]` like the integer form, in the badges,
-the headword's pitch and the Anki pitch markers alike. `reading [n]` stays in
+the headword's pitch and the Anki pitch markers alike. A pattern may also mark
+accent phrases (#810): `.` between phrases and a final `-` on a phrase that does
+not drop after its last mora, so 月雪花 is `LH.LH.LH`, いの一番 `HL.LHLL` and
+千載一遇 `LHHH-.LHHH-`. Each phrase is numbered within itself, as Daijirin and
+Shinmeikai do (`[2]-[2]-[2]`, `[1]-[2]`, `[0]-[0]`); a phrase boundary draws
+no downstep hook unless its phrase drops, the graph starts a new line at each
+phrase, and the first mora of each later phrase carries
+`data-accent-phrase-start`. A pattern with neither mark reads as before, and a
+pattern of more than one phrase has no group. A string position may also end
+in the word's actual pronunciation (#810): kana after a space, following
+either a pattern or a downstep number, so 症候群 しょうこうぐん is
+`{"reading": "しょうこうぐん", "pitches": [{"position": "LHHLLL ショーコーグン"}]}`
+or `"3 ショーコーグン"`, and 千載一遇 `"LHHH-.LHHH- センザイイチグー"`. The
+pitch list and the Anki `{pitch-accent-graphs-jj}` labels write those kana in
+place of the reading, and the position, `nasal` and `devoice` count their
+morae. The reading still keys the entry: lookups, the headword's reading and
+its pitch, and every label use it. The kana ride in `position` because
+hoshidicts reads only the `position`, `nasal` and `devoice` of a pitch and
+hands a string position over whole; a position without them reads as before.
+Yomitan accepts only `H` and `L` in a string position, so a dictionary that
+uses either #810 form is for Hachidori. Design's **Show えい as a long
+vowel** (`pitchAccentLongEi`, off by default) writes the pitch text's えい as
+えー, as 日本国語大辞典 does: せんせい reads せんせー and センセイ, センセー.
+The rule is by mora: an い or イ straight after an え-row mora (え け げ せ ぜ
+て で ね へ べ ぺ め れ, or one ending in a small ぇ, in either kana) becomes
+ー, unless it is the first mora of an accent phrase, which belongs to another
+word. No other word boundary is known to it, so 毛糸 けいと reads けーと too. It changes the popup's pitch
+text alone, not the headword's reading, labels or Anki fields. `reading [n]` stays in
 every accent's tooltip and accessibility label. **Show pitch on the reading**
 draws the headword's pitch on its reading, not in its furigana (#606), which
 stays what it is with the pitch off: the reading follows the headword where
@@ -1719,9 +1839,19 @@ revision counters. Each word row is exactly `[wordKey, maturityFlag,
 sortedNoteIds]`; rows never retain note fields, note-type names, deck names or
 card data. The index is derived state and is excluded from backups.
 
-`hd_anki_word_status` answers a page's batch of headwords from the same rows,
-held in the worker's memory and keyed only by the first Anki Template's
-source, without reading storage or contacting Anki: each headword resolves to
+`hd_anki_word_status` answers a page's batch of headwords from rows held in
+the worker's memory, using the first Anki Template's source with **All of Anki**
+scope regardless of its mining duplicate scope. Reading → Word highlighting →
+**Other note types** (`wordHighlightNoteTypes`, #700) adds note types to that
+source, each with the field that holds its word, for notes outside the
+Template's note type and the recognised Kiku, Lapis and Senren families, such
+as a premade core deck; mining's duplicate checks never read them, and a note
+type or field Anki no longer has is skipped at the next refresh. Enabling word
+highlighting adds that source to the existing index refresh lifecycle; it
+shares a snapshot if mining already uses All of Anki and no other note types
+are named, and disabling highlighting removes a source that mining no longer
+needs. No second scheduler or storage key is involved.
+Status batches never read storage or contact Anki: each headword resolves to
 `known` (a mature row), `learning` (an immature row) or `unknown` (no row), and
 the reply carries those rows' `rowRevision`. A source with no cached snapshot
 — a different Template source, or no Anki configuration — answers
@@ -1730,7 +1860,10 @@ rather than a page of unknown words. The worker sends
 `hd_anki_word_status_changed` to every reading tab (`hachidori-anki-content`)
 so content scripts re-read status for the headwords already shown rather than
 resegmenting. After a row change (an add, a click-time repair or the 30-minute
-refresh) it carries the new `rowRevision`. It carries `revision: null` when
+refresh) it carries the new `rowRevision`. Confirmed writes update both applicable
+snapshots in one storage write; live duplicate repairs affect only their own scope,
+and external changes reach highlighting on its next refresh.
+It carries `revision: null` when
 the evidence itself changes: for another Template source (whose rows arrive
 with its first pull), when a linked browser's link completes its hello (on
 connecting and reconnecting), and on unlinking. Revisions on either side of a
@@ -1903,9 +2036,10 @@ arrives. Each batch carries the hover's frequency options and its
 not split out at all.
 
 Status comes from `hd_anki_word_status`. Its first request carries no
-headwords: an index with no rows for the first Template (`statuses: null`)
-leaves the page unsegmented and unmarked until the worker's change signal.
-Otherwise the headwords of the spans shown are asked in one batch:
+headwords. Without an index (`statuses: null`), a nonempty manual known/ignored
+list supplies statuses and other dictionary words count as unknown. With
+neither source, the page stays unsegmented and unmarked. An available index
+supplies the headwords of the spans shown in one batch:
 
 - A headword marked as known or ignored (below) takes that status instead of
   its card's.
@@ -1973,10 +2107,20 @@ asking the index again. The record is in backups and shared like the other
 user data (below): a linked browser's change goes to its host, which owns the
 record, and comes back through the mirror.
 
+Settings → Word highlighting → **Known words** accepts one dictionary-form
+word per line. **Mark as known** sends `hd_known_words_add { text, profileId? }`
+through the same storage queue. `withKnownWords` trims each line, skips blanks
+and duplicates, appends new known words and removes those words from ignored,
+preserving the other marks and languages. The whole batch is one revision and
+one write; an already-known batch writes nothing. The reply's `added` count
+drives the confirmation. Failed submissions keep their text for retry, and a
+pasted draft must be saved or cleared before changing the edited language.
+This uses the existing backup and sharing record, with no new storage format.
+
 `word-highlights.js` adds the two toggle buttons (`aria-pressed`) to each
 entry's action row after its Anki and pronunciation buttons, and moves them
-with the shown result in the pinned header, while Highlight words by Anki
-status is on. Only Default's stylesheet styles them; with another renderer the
+with the shown result in the pinned header, while Highlight words by status
+is on. Only Default's stylesheet styles them; with another renderer the
 keybinds act alone. The keybinds are browser shortcuts too, like the other
 popup actions, and either acts only on an open popup's current entry.
 A failed write names its error in the button's label until it is pressed
@@ -2099,11 +2243,20 @@ that KANJIDIC lacks, among them numerals and letters (２ ふた, so ２人 is
 ２(ふた)人(り)), and its compound readings. A compound reads either one part per
 character, as 日本 に|ほん, which splits 日本 and 日本語 にほんご, or as a whole, as
 今日 きょう, which keeps one ruby inside its run: 今日中 きょうじゅう is
-今日(きょう)中(じゅう). Where several splits read, those that read the most
+今日(きょう)中(じゅう). A compound reads with rendaku too (助太刀 すけだち is
+助(すけ)太刀(だち)). Where several splits read, those that read the most
 characters by compounds count, as Jitendex reads a known compound before its
 characters, so 河原者 かわらもの is 河原(かわら)者(もの) although 河 か and 原 わら
-also read it; two that read as many keep one ruby, as does a run that kanwa
-cannot read either (景色 けしき). A run that KANJIDIC reads keeps that split, so
+also read it; two that read as many keep one ruby. A run of kanji that kanwa
+reads only as one whole compound (文字 もじ), or cannot read, is read a third
+time (#789): every kanji by its forms but one block of the run, which takes the
+rest of the reading, so 景色 けしき is 景(け)色(しき), 親父 おやじ is 親(おや)父(じ)
+and 乳母車 うばぐるま is 乳母(うば)車(ぐるま). The shortest block that reads counts
+(目論見 もくろみ is 目(もく)論(ろ)見(み)); a form that is only the start of a longer
+one, such as a kun'yomi's stem without its okurigana (明 あ of あ.かり), does not
+count unless it is an ichidan stem (見 み of み.る), so 明日 あした keeps one ruby,
+as does a run that two blocks of one length read (河原 かわら) or none reads (今日
+きょう). Digits and letters keep kanwa's reading. A run that KANJIDIC reads keeps that split, so
 印度 インド stays 印(イン)度(ド) though kanwa reads it as a whole, and 日本 にっぽん
 stays 日(にっ)本(ぽん). Every other reply is unchanged. `extension/vendor/kanjidic/kanji-readings.json`
 and `extension/vendor/kanwa/kanwa-readings.json` hold the readings; the engine
@@ -2611,8 +2764,9 @@ themes keep the glyph visible in both places.
 Reduced motion disables the animation.
 
 Design → Definitions → Compact glossaries (`glossaryLayoutMode`) is Yomitan's
-`general.glossaryLayoutMode` with its stored values `default` and `compact`
-(Compact popup). `createPopupAppearance` sets
+`general.glossaryLayoutMode` with its stored values `default`, `compact`
+(Compact popup) and `compact-popup-anki` (Compact popup and Anki). Both compact
+values look the same in the popup. `createPopupAppearance` sets
 `data-hoshidicts-glossary-layout="compact"` on the popup host, and
 `render/reader.css` applies Yomitan's compact rules to the unchanged glossary
 markup: a definition's plain glosses, with their tags, and the items of a
@@ -2625,6 +2779,17 @@ faint text is below 3:1 against the card, the bar uses its muted text colour.
 The reader and the Design preview relayout masonry on a change without
 re-rendering, so Note drafts and child popups survive it. Only Default's
 stylesheet has the rules, and Anki notes never load it.
+
+Compact popup and Anki also writes Anki glossary fields as Yomitan's
+`compact-popup-anki` does (yomidevs/yomitan@67db60d): a term-bank row with
+several glossary elements joins them with ` | ` instead of a list
+(`default-anki-field-templates.handlebars` L25-L26), and the field carries
+`anki-compact-gloss-style.js`'s rules scoped to `.yomitan-glossary`, so a
+structured `ul[data-sc-content="glossary"]` shows on one line. It is part of
+the checked Anki configuration, as Smaller Anki cards is. Smaller Anki cards
+resolves those rules like any dictionary CSS: a list or list item the cascade
+shows inline is written inline, so the field reads
+`to live on (e.g. a salary) | to live off | to subsist on` without bullets.
 
 Each popup owns one requested preview image, including a still-loading image.
 A load may resume only that current intent: it cannot replace a newer
@@ -2728,6 +2893,15 @@ view does not retain expansion/scroll, and uses the current kanji tab. Issue #9
 requires the prior term view's exact state instead.
 
 ![Back restores an expanded Study view](assets/kanji-back.png)
+
+Bundled popups leave backdrop filtering off so opening them keeps the page's
+text rendering unchanged (#751). Chromium's colour-changing backdrop filters
+turn off LCD subpixel antialiasing elsewhere on the page; on minimum Chrome 128,
+blur alone does too. Default's Custom CSS backdrop-filter override still applies.
+
+![Page text with the popup closed, with the original saturation filter, and with no backdrop filter](assets/issue-751-page-text.png)
+
+![Crystal without backdrop filtering, Grey palette](assets/issue-751-crystal-grey.png)
 
 ## Dictionary presentation boundary
 
@@ -3017,8 +3191,10 @@ length limit or trimming is imposed; existing options transport validation still
 applies. The browser parses the stylesheet and ignores invalid rules.
 
 The live reader and preview share one small constructed-stylesheet owner. It
-adopts the custom sheet last in the popup shadow root, after built-in adopted
-sheets and ordinary dictionary styles (including ones loaded later). Normal CSS
+adopts the user's sheets last in the popup shadow root, after built-in adopted
+sheets and ordinary dictionary styles (including ones loaded later): one per
+switched-on user script with CSS, in list order, then Custom CSS
+([user scripts](user-scripts.md)). Normal CSS
 specificity and `!important` still apply. Shadow DOM supplies the scope without
 rewriting selectors or wrapping CSS; use `.gsm-hoshidicts-popup` to target the
 popup. The sheet is not added to the page document or the source-highlight layer.
@@ -3385,13 +3561,18 @@ extension contexts, which supplies its tab ID and confirms the same document
 without content-script messaging. Reloading the
 same URL or retaining an old document in the back/forward cache cannot pass as
 the document that requested the picture.
+Screenshots use JPEG by default. **AVIF screenshots** under **Advanced →
+Experimental features** captures uncropped local viewports as PNG, then encodes
+one still AVIF in the offscreen document. When AV1 encoding fails it encodes
+JPEG at quality 95 from the same pixels. Linked screenshots and video-specific
+screenshot paths use JPEG.
 Chrome's capture rate limit is honoured with
 one wait and retry, and that wait is long enough to switch tabs, so ownership is
 checked again after it rather than once at the start. The
-reply is the picture's name, not its upload, so the reader shows itself again as
-soon as the pixels are taken. The worker holds that one pending picture and stores
+reply is the picture's name, not its upload, so the reader shows itself again
+once the screenshot is ready. The worker holds that one pending picture and stores
 it through the ordinary `storeMediaFile` gateway under its own
-`hachidori-screenshot-<uuid>.jpg` name inside the queued write, once the
+`hachidori-screenshot-<uuid>.avif` or `hachidori-screenshot-<uuid>.jpg` name inside the queued write, once the
 generation, configuration and duplicate decisions have been made, so duplicate
 checks, overwrite policies and existing values are untouched; preflight and an
 initial rejection upload nothing. Only that note's own picture is consumed, so a
@@ -3429,32 +3610,60 @@ separate from Hachidori's “reading tab moved” error, which occurs before the
 capture API runs. Hachidori uses Chrome's normal
 [`tabs.captureVisibleTab`](https://developer.chrome.com/docs/extensions/reference/api/tabs#method-captureVisibleTab)
 API and cannot guarantee capture of DRM-protected video. A successful capture
-response does not tell the extension whether the browser omitted that video,
-and Hachidori does not guess DRM from black pixels: a video can show a black
-frame.
+response does not tell the extension whether the browser omitted that video.
+Hachidori guesses it from black pixels only for a Netflix mining subtitle note
+(below), where the fallback is still a picture of that moment; elsewhere a
+video can show a black frame.
 
-**Netflix preview screenshots** is a separate experimental switch, off by
-default. On a top-frame Netflix watch page it substitutes Netflix's own timeline
-preview JPEG for `{screenshot}`. These images are lower resolution and can show
-a nearby moment rather than the exact video frame; they contain no page UI or
-subtitle overlay. This is the preview-image approach used by Language Reactor,
-not protected-video readback. See the [capture investigation](netflix-screenshot-research.md)
-for the inspected implementations and their limitations.
+With **YouTube mining** on, `{screenshot}` for a note from a YouTube caption is
+the video's own frame rather than the viewport ([YouTube mining](#youtube-mining)).
+
+With **Netflix mining** on, `{screenshot}` for a note from a Netflix subtitle
+(a request with a `netflix` field) is the video's picture alone. The reader
+asks Netflix's reader (`HDNetflix.screenshot`) to take it: that hides what
+Netflix draws over the video, its subtitles, controls, skip and next-episode
+buttons and paused-title overlay, with one stylesheet of Netflix's own class
+names that sets `opacity: 0` and `transition: none`, so they are gone before
+the reader's two-frame wait rather than fading out during it. It then sends
+`hd_anki_screenshot` with a `crop`: where the `<video>`'s picture is, as
+fractions of the viewport. Netflix's `<video>` fills its player, so a picture
+whose shape is not the player's is drawn whole and centred in it
+(`object-fit: contain`) with bars beside it; the crop is that picture, worked
+out from the element's box and the video's `videoWidth` and `videoHeight`.
+The worker validates the crop, takes the viewport capture as usual and, after
+its ownership checks, cuts the crop out of it with `createImageBitmap` and an
+`OffscreenCanvas` into a JPEG at quality 0.92, for a linked browser too; a
+picture that fills the viewport, such as a 16:9 title full screen on a 16:9
+display, is kept as captured rather than encoded again. Hiding is counted like
+the reader's concealment and lifted once the picture is taken. Netflix may
+rename these classes, which would leave its drawing in the picture.
+
+A cropped picture with no pixel brighter than 16 of 255 in any channel is
+taken to be protected video that Chrome left out of the capture, as it can
+with graphics acceleration on, and Netflix's own timeline preview JPEG stands
+in for it. Any other `{screenshot}` on a top-frame Netflix watch page is the
+preview. Previews are lower resolution and can show a nearby moment rather
+than the exact video frame; they contain no page UI or subtitle overlay, and
+protected playback does not turn them black. This is the preview-image
+approach used by Language Reactor, not protected-video readback. See the
+[capture investigation](netflix-screenshot-research.md) for the inspected
+implementations and their limitations.
 
 The worker invokes `netflix-preview.js` in the exact requesting document's main
-world only when a screenshot is requested with this switch on. It uses the
-current watch player's `getTrickPlayFrame` and feeds the JPEG into the same
-pending screenshot, upload and cleanup lifecycle. Existing active-tab,
-document, route and window checks still apply. A missing player or preview is
-a screenshot warning on the otherwise successful note. It does not silently
-substitute a potentially black viewport capture. Other pages and the switch-off
-path retain their ordinary screenshots. It needs neither the Netflix mining
-switch nor a subtitle timeline, recording grant, replay or additional permission.
+world only when a preview is wanted. It uses the current watch player's
+`getTrickPlayFrame` and feeds the JPEG into the same pending screenshot,
+upload and cleanup lifecycle. Existing active-tab, document, route and window
+checks still apply. A missing player or preview is a screenshot warning on the
+otherwise successful note: a black picture is never kept, and a note not from
+a subtitle never falls back to the viewport. Other pages and the switch-off
+path retain their ordinary screenshots. The preview needs no subtitle
+timeline, recording grant, replay or additional permission.
 
 Migaku takes its card screenshot with `tabs.captureVisibleTab`. Its Chrome Web Store
 package (version 1.30.15.0, inspected for #507) calls `tabs.captureVisibleTab`
 for the reading tab's window as PNG and crops the picture to the video;
-Hachidori's default screenshot path keeps the whole viewport. Migaku's audio clip comes from a
+Hachidori's default screenshot path keeps the whole viewport, and a Netflix
+mining note's is cropped to the video in the same way. Migaku's audio clip comes from a
 `tabCapture` stream. Both calls receive what Chrome composites for that window,
 so in the same browser, graphics settings and frame, Chrome decides for both
 whether the picture includes protected video:
@@ -3485,7 +3694,9 @@ whether the picture includes protected video:
 Settings → Advanced → Experimental features → **Netflix mining**
 (`options.experimental.netflixMining`, off by default) gives notes mined from a
 Netflix subtitle the line's own audio, a looping GIF of it, and the whole line
-as the sentence, and pauses the video while a subtitle line is hovered. It is
+as the sentence, gives a note from a watch page a `{screenshot}` of the video
+alone or Netflix's preview image (above), and pauses the video while a subtitle
+line is hovered. It is
 Netflix only, and every part fails closed: a note that cannot get its line is
 added with its other fields and a warning.
 
@@ -3496,7 +3707,7 @@ the page's main world, before Netflix's own bundle, and `netflix-subtitles.js`,
 `netflix-audio.js` and `netflix-content.js` beside the manifest's content
 scripts. The worker
 applies the flag at startup and on every options change, serialised like the
-Google Docs flag; turning it off unregisters both. Chrome adds a registered
+Google Docs switch; turning it off unregisters both. Chrome adds a registered
 script only to pages that load after it is registered, so a Netflix page that
 was open when the switch went on has the reader without `netflix-content.js`
 (#548). The reader of such a page, in its top frame, asks the worker once with
@@ -3562,7 +3773,7 @@ match at the reader's sentence found inside it; when that sentence is not in the
 cue exactly once, the reader's own sentence is kept. Nested lookups inherit the
 cue but keep their own sentence.
 
-**Anki.** `{sentence-audio}` renders `[sound:hachidori-sentence-audio-<uuid>.wav]`
+**Anki.** `{sentence-audio}` renders `[sound:hachidori-sentence-audio-<uuid>.mp3]`
 once a recording is held and stored, and is refused in the first field like
 `{screenshot}`. For a recognised Kiku or Lapis note type a blank
 `SentenceAudio`, and for Senren a blank `sentenceAudio`, receive
@@ -3607,6 +3818,12 @@ later, with the switch off too, so the video is never left silent. Another
 graph that already has the element leaves it alone, and the tab-capture path
 below records its lines.
 
+Firefox has no `MediaStreamTrackProcessor`. There, on YouTube only, whose media
+is not protected, the copy goes to a mono `ScriptProcessorNode` of 2,048 frames
+instead, connected to the destination so that it runs; each block is taken to
+end when it reaches the page. Netflix and Crunchyroll leave the video's sound
+alone in Firefox.
+
 The copy's blocks fill one `Float32Array` of 30 seconds at the context's rate,
 about 5.3 MB at 44.1 kHz, in the page's memory and nowhere else. Only playback
 at 1× is kept: a played stretch opens while the element plays at 1× with
@@ -3637,17 +3854,19 @@ plays the line on (`replay` with `playOn`: no seek, and no seek back; it pauses
 at the clip's end, keeping the paused state the reader asked for) and the
 buffer keeps the rest. Otherwise the page replays the line through the player,
 which the viewer now hears, and the clip is cut afterwards. A line not all
-heard at 1× in the end is `unheard`. A clip of exact zeros is reported as
-silent; otherwise its 16-bit mono WAV (base64, as extension messages are JSON)
-goes to the worker as `hd_netflix_line_audio`, which requires the switch and
+heard at 1× in the end is `unheard`. A clip of exact zeros means the video's
+sound does not reach Web Audio, as with Netflix in Edge on Windows, where
+Migaku's tab capture records it: the line is recorded with tab capture (below),
+and so is every later line of the page. Otherwise its MP3 (see **Sentence
+audio**, in base64 as extension messages are JSON) goes to the worker as `hd_netflix_line_audio`, which requires the switch and
 the top-frame watch document that asked, as `hd_netflix_capture_start` does but
 not the active tab, since nothing is captured, and holds it with the same
 `sentenceAudio` lifecycle as a recorded one. The reader stays visible: nothing
 is captured.
 
 **Recording.** For a `{gif}` field, and for sentence audio while the line audio
-is not running, the reader records the line with tab capture, after the
-screenshot. It adds a hidden recorder frame, `netflix-recorder.html`, to the
+is not running or once it has kept a line as exact zeros, the reader records
+the line with tab capture, after the screenshot. It adds a hidden recorder frame, `netflix-recorder.html`, to the
 Netflix page (outside Netflix's app root) and
 sends `hd_netflix_capture_start` with the cue. The worker requires the switch, a
 top-frame sender in the active tab at a `https://www.netflix.com/watch/` address
@@ -3674,10 +3893,15 @@ stream's video track too and reads it with a second `MediaStreamTrackProcessor`:
 it draws each `VideoFrame` into an `OffscreenCanvas` at most 480 px wide, reads
 back its RGBA and closes the frame at once, keeping no more than ten frames a
 second by the frames' own timestamps and placing each on the same wall clock.
+The GIF is of the video alone: the reader sends the crop a `{screenshot}` of
+the line gets (see [Page screenshot when mining](#page-screenshot-when-mining)),
+which the frame cuts out of each frame as it does YouTube's, and what Netflix
+draws over its video is hidden for the replay. A recording of the sound alone
+hides and crops nothing.
 When no field maps `{sentence-audio}`, or the line audio records it, the request
 sets `audio: false`: the frame still opens the audio track, which mutes the tab
-for the replay and tells it when the capture has caught up, but encodes no WAV
-and the worker holds none. Chrome mutes a captured tab, so the replay is silent,
+for the replay and tells it when the capture has caught up, but encodes no
+sentence audio and the worker holds none. Chrome mutes a captured tab, so the replay is silent,
 but its sound reaches the line audio's graph before that mute, so the buffer
 keeps the line and the reader cuts its sentence audio from that once the
 recording is over. A recording nobody
@@ -3701,8 +3925,8 @@ and need not list the watch page's last (#548).
 `hd_netflix_capture_finish` has the frame wait up to 500 ms for the last audio,
 stop the stream, take the median wall-minus-media offset of the pairs, and cut
 the PCM to the cue ± 250 ms. A clip of exact zeros is reported as silent;
-otherwise it is encoded as a 16-bit mono WAV (the removed recorder's encoder)
-and passed to the worker on the port. When video was captured, the frame places
+otherwise it is encoded as the line's MP3 (see **Sentence audio**) and passed
+to the worker on the port. When video was captured, the frame places
 the kept frames by the same offset, keeps those inside the cue's own window
 (not padded), and encodes a looping GIF of them with the pinned MIT encoder
 gifenc (`extension/vendor/gifenc.js`, see `distribution/THIRD_PARTY_NOTICES.md`),
@@ -3712,7 +3936,7 @@ quantiser costs nearly as much for one detailed frame as for the whole line, so
 a palette per frame took 7–9 s for a 4 s line of anime-style frames against
 about 0.7 s for one. A GIF
 it cannot make is simply absent, so `{gif}` falls back to the screenshot. The
-GIF is passed to the worker beside the WAV, even when the audio was silent. The
+GIF is passed to the worker beside the MP3, even when the audio was silent. The
 worker holds each like the screenshot:
 one pending recording, stored with `storeMediaFile` inside the queued write,
 its fields emptied and a warning added when the upload is refused, released
@@ -3721,6 +3945,28 @@ kept after an uncertain one, and discarded by token
 (`hd_anki_screenshot_discard`, which releases any kind) when the reader
 abandons the submission. A replay that fails cancels the recording with
 `hd_netflix_capture_cancel`, and the reader removes the frame whatever happens.
+
+**Sentence audio.** Both the line audio and the recorder frame encode a line
+with `sentence-audio.js`: a mono MP3 at 64 kbit/s, about 8 kB a second against
+the 16-bit WAV's 96 kB, which `[sound:]` plays in every Anki client (AnkiMobile
+plays neither Ogg nor Opus). The encoder is lamejs 1.2.7 (`@breezystack/lamejs`,
+Alex Zhukov's JavaScript port of LAME, LGPL-3.0, `extension/vendor/lamejs.js`,
+see `distribution/THIRD_PARTY_NOTICES.md`): an ES module with no `eval` or
+WebAssembly. It keeps a 44.1 or 48 kHz sound at its rate (MPEG-1 Layer III)
+and resamples others. Before encoding, the clip is levelled: one gain brings
+its mean (RMS) level to −20 dBFS, louder or quieter, as far as its loudest
+sample can go without passing −1 dBFS, so a line sounds the same whatever the
+player's volume (which the element applies before the line audio's tap) or the
+title's mix. The reader encodes on the page's own thread, where a line of a few
+seconds takes hundreds of milliseconds, so the encoder works through it four
+frames at a time and hands the thread back to the page whenever 25 ms of work
+have run, which keeps the page's tasks under about 50 ms. The reader loads the module by its extension URL
+(`import(chrome.runtime.getURL("sentence-audio.js"))`, as `content.js` loads
+`overlay-mode.js`) when it first adds a line, so pages that never add one never
+load it; the manifest exposes `sentence-audio.js`, `base64.js` and
+`vendor/lamejs.js` to `https://www.netflix.com/*` and `https://www.youtube.com/*`
+for that, and the recorder frame imports it directly. The worker holds only an
+MP3: the base64 must begin with an MPEG frame's sync, eleven set bits.
 
 **Subtitle positioning.** With Netflix mining on, the reader calls
 `HDNetflix.setSubtitleDragging(true)`. A left-button drag on the native subtitle
@@ -3768,9 +4014,11 @@ then. The page's seek back reports itself after its answer and is not taken
 for the viewer's; a line played on has no seek back, so the viewer's next seek
 is the viewer's.
 
-**Warnings.** No timing (with its reason), no capture grant (click the toolbar
-button once on the tab, or add notes with the **Add the current popup entry to
-Anki** shortcut), a missing Netflix player or an unfinished replay are each a
+**Warnings.** Without the capture grant the note is not added: the popup says
+to click the toolbar button once on the tab and add again, or to add notes with
+the **Add the current popup entry to Anki** shortcut, so the next note gets its
+media instead of a note going in without them. No timing (with its reason), a
+missing Netflix player or an unfinished replay are each a
 warning on the added note, named for the media its fields map: `Sentence
 audio:`, `GIF:` or `Sentence audio and GIF:`. A silent recording (a muted video
 or protected playback; turning off Chrome's graphics acceleration can help) is a
@@ -3788,7 +4036,7 @@ Netflix's subtitle data, the profile name and the player API are Netflix's
 private interfaces and may change without notice; when they do, notes keep their
 text and screenshot and say why they have no line audio or GIF. Nothing of
 Netflix is stored: timelines and the last 30 seconds of sound live in the
-page's memory, a tab recording in the recorder frame's, and only the final WAV
+page's memory, a tab recording in the recorder frame's, and only the final MP3
 and GIF reach Anki. Routing the video through Web Audio has costs: the picture
 can lead the sound by the context's output latency, because Chrome's Web Audio
 source tells the media clock of no output delay, which is small on wired output
@@ -3796,6 +4044,251 @@ and can be noticeable over Bluetooth; and the video plays through Hachidori's
 graph until the page reloads, even with the switch off. The research behind
 this design, and how other tools get line audio, is in
 [netflix-audio-research.md](netflix-audio-research.md).
+
+### YouTube mining
+
+**Media formats and source information (#717–#719).** Anki → **Video mining**
+configures the media of every site.
+`videoAudioFormat` is MP3 (the existing default) or Ogg Opus; `videoAudioBitrate`
+is 32–128 kbit/s, default 64. Both heard-line and tab-capture audio use the same
+encoder and level normalization. Opus uses native WebCodecs and Mediabunny's Ogg
+muxer; MP3 keeps the bundled LAME encoder. MP3 is the choice for AnkiMobile.
+
+`{gif}` retains its name and screenshot fallback, and now writes the selected
+`videoImageFormat`: GIF (the existing default), animated WebP or animated AVIF.
+`videoImageQuality` (1–100, default 70) controls WebP/AVIF. Sampling stays at
+10 fps and at most 480 pixels wide. A dedicated worker encodes WebP frames
+with the browser's canvas encoder and writes their WebP animation chunks;
+AVIF uses native AV1 encoding and Mediabunny's MP4 sample tables, adding the
+AVIF primary image, image-sequence brands, picture handler and repeating edit
+list. A browser without the selected encoder reports the failure and keeps
+the screenshot. The worker terminates after each animation. Nothing is
+downloaded at runtime. The packaged Mediabunny module is pinned and checked
+against its matching source distribution by the release packager.
+
+`{miscInfo}` supplies `Video title - Channel name` from YouTube's player data,
+or Netflix's title/episode text from its player controls, with parts separated
+by ` - `. The hovered subtitle pins that text, so a later video does not change
+the note's attribution. This works even when a subtitle timeline is unavailable.
+On other pages, or when the site supplies no title, the marker uses
+`{document-title}`. Existing mappings are preserved; choose `{miscInfo}` in
+the desired Anki field to use it.
+
+Settings → Anki → Video mining → **YouTube mining** (`options.youtubeMining`,
+a global option, on by default) gives notes mined from a YouTube caption what
+Netflix mining gives a Netflix subtitle: the whole line as the sentence, its own audio for
+`{sentence-audio}`, a looping GIF of it for `{gif}`, and the video paused while
+a caption is hovered. A caption's `{screenshot}` is the frame the video shows. It is a
+separate switch from Netflix mining, which is still experimental, and each
+switch gates only its own site.
+Every part fails closed as Netflix's does: a note without its line is added
+with its other fields and a warning.
+
+**One layer for both sites.** YouTube runs on the code Netflix mining uses, not
+a copy. `netflix-page.js` is the page script of both: on `www.youtube.com` it
+reads YouTube's captions instead of hooking Netflix's JSON, and its replay,
+play-on, pause and resume work through each site's player controls (Netflix's
+player API, YouTube's player element's methods). `netflix-content.js` is the
+video-site reader: `createVideoSite(window,
+site)` takes a description of the site's page events, video IDs, subtitle
+formats and statuses, where its `<video>` and subtitle layer are, its recorder
+page and its worker requests. The file describes Netflix and makes its reader,
+`HDNetflix`, on `www.netflix.com` only; `youtube-content.js` describes YouTube
+and makes `HDYouTube`. The cue matching, hover pause, line audio
+(`netflix-audio.js`), tab recording (`netflix-capture.js`, which
+`youtube-recorder.html` loads with YouTube's port and name), GIF encoding and
+the Anki handling are shared. In the worker, `background-video.js` is the
+service both sites use for their recorder port and their capture, line-audio
+and load requests; `background-netflix.js` and `background-youtube.js` give it
+each site's names, targets (`hachidori-netflix`, `hachidori-youtube`) and the
+pages it plays on. `site-scripts.js` registers and unregisters a site's scripts
+with its switch, for `netflix.js` and `youtube.js`. Netflix's scripts,
+messages, requests and replies are as they were.
+
+**Scripts.** While the flag is on, `youtube.js` registers two scripts for
+`https://www.youtube.com/*` at `document_start`, top frame only:
+`netflix-page.js` in the page's main world, and the video-site layer
+(`netflix-subtitles.js`, `netflix-audio.js`, `netflix-content.js`) with
+`youtube-content.js` beside the manifest's content scripts. A YouTube page that
+was open when the switch went on asks once with `hd_youtube_load`, as Netflix's
+does with `hd_netflix_load`; the player loaded its captions before the page
+script was there, so a note says to reload until the captions are loaded again
+(switching the caption track does that too). The manifest needs no new
+permission: `<all_urls>` already covers the page, and only
+`youtube-recorder.html` is web-accessible, to `https://www.youtube.com/*`.
+
+**Captions.** YouTube's player loads the caption track it shows as json3 from
+`/api/timedtext`, with a proof-of-origin token; the same address without the
+token returns an empty file. So Hachidori fetches nothing. On YouTube the page
+script wraps `XMLHttpRequest.prototype.open` and, for a request to this origin's
+`/api/timedtext` with `fmt=json3`, an 11-character `v` and a language, posts
+the response text when it loads with status 200: `{ kind: "subtitle", movieId,
+trackId: "shown", closedCaptions: false, format: "json3", language, text }`,
+where `language` is the translation's `tlang` or else `lang`. Every other
+request is opened exactly as the player asked. The player shows one track at a
+time and loads a track again when it is chosen, so a video's latest file is the
+one on screen: the reader keeps it as the video's only track, whatever its
+language (typed, auto-generated or translated). The page also posts which video
+its player (`#movie_player`) plays, `{ kind: "video", movieId }`, from
+`getVideoData()` on `yt-navigate-finish`, `yt-player-updated` and the main
+video's `loadstart`, `loadedmetadata` and `playing`, and when the reader asks
+with a `state` command. That video, not the address, is the watched one: the
+miniplayer keeps playing it on other pages of the site. A new video drops the
+previous one's timeline. Both sides keep the watched video and the latest
+other one, since inline previews load captions too. A live stream posts
+`{ kind: "status", subtitles: "live" }` and its captions are not read.
+
+`netflix-subtitles.js` parses json3 (`parseJson3`): each event with `segs`
+becomes a cue from `tStartMs` for `dDurationMs`, its text the segments' `utf8`
+joined, without direction marks; events that only append a line break
+(`aAppend`) are skipped, and the text is never markup. Auto-generated captions
+roll up in a window (`wWinId`): a line stays on screen while the next is said.
+There a cue ends where the next line of its window starts, which is when its
+words were said, so the sentence audio is that line's, and `shownUntilMs` keeps
+its own end, which `matchingCues` matches a hovered line against. Netflix's
+cues have no `shownUntilMs` and match as before.
+
+**The line.** A caption is text inside `#movie_player
+.ytp-caption-window-container`; its line is the `.caption-window` it is in (an
+auto-generated window holds two rows, and the row under the pointer is the
+hovered text). The observation, matching, the whole-cue sentence and the
+request field work as for Netflix, with `youtube: { cue: { movieId, startMs,
+endMs } }` or `youtube: { unavailable: reason }` (`no-timeline`, `live`,
+`failed`, `no-match`, `ambiguous`). While an ad plays (`#movie_player` has
+`ad-showing`), its captions are not observed, the line audio keeps nothing for
+any video, hover pause leaves the ad playing and a replay is refused with
+`ad`. With **Switch language automatically** on, a lookup in a caption uses the
+profile of the caption track's language (docs/languages.md 8.5): YouTube marks
+an auto-generated track's caption window with its language but a typed track's
+with none, and the page's own `lang` is YouTube's interface language.
+
+**Media.** Line audio, replays, play-on and tab recording are Netflix's, through
+YouTube's own player methods (`seekTo`, `playVideo`, `pauseVideo`,
+`getCurrentTime`, `getPlaybackRate`, `setPlaybackRate`), which keep its
+controls in step. Requests are `hd_youtube_line_audio`,
+`hd_youtube_capture_start`, `hd_youtube_capture_finish` and
+`hd_youtube_capture_cancel`, checked as Netflix's are, except that the tab
+needs only to show a `www.youtube.com` page; the recorder connects on
+`hachidori-youtube-recorder`. A YouTube page has more than its player, so a
+`{gif}` keeps only the video: the reader sends the place of the `<video>`'s
+picture in the viewport as fractions of it, with the viewport's aspect ratio
+(YouTube sizes its `<video>` to its picture, so that is the element's box), and the recorder
+cuts that part out of each frame, allowing for the bars Chrome adds when it
+fits the tab into the capture's size. For a note from a caption (the reader
+sends `hd_anki_screenshot` with `videoFrame: true` when the request has a
+`youtube` field) on a YouTube page with the switch on, the worker takes
+`{screenshot}` from the video itself; a note from other text on the page, such
+as a comment, gets the viewport as anywhere else. `youtube-frame.js` runs in
+the exact reading document's isolated world, draws the player's current frame
+into a canvas at the video's own size and returns it as a JPEG, through the
+same pending-screenshot lifecycle as any picture. A player that shows no
+picture yet answers `none` and the ordinary viewport screenshot is taken, and
+so does a protected video (one with `mediaKeys`, such as a rental), which a
+canvas reads back as black; a frame that cannot be read is a screenshot
+warning. YouTube's ordinary video is the page's own media, so its pixels can
+be read; the picture has no captions or player controls on it.
+
+**Layouts and keys.** The default, theatre and fullscreen layouts and the
+miniplayer use the same player, captions and video, so all of them work; the
+reader finds a caption under the auto-hidden control bar, its time display and
+chapter title included, or the miniplayer's scrim from its own text (see the
+pointer-scanning rules above).
+YouTube makes the whole document fullscreen, so the popup shows over the video
+as on any page. YouTube's own caption overlay stays as it is: Hachidori reads
+it and does not hide or move it, and YouTube's own caption drag moves it, so
+Netflix's subtitle drag is not added. Hachidori's default popup keybinds use
+Alt, and YouTube's shortcuts ignore keys pressed with Alt: on youtube.com, with
+a popup open, Alt+P, Alt+V, Alt+B, Alt+F, Alt+↑, Alt+↓, Alt+PageUp, Alt+PageDown,
+Alt+Home and Alt+End left the video's time, pause, speed, volume and fullscreen
+as they were. Shorts (another player), players embedded in other sites,
+`m.youtube.com`, `youtube-nocookie.com`, YouTube Music and live streams are not
+supported.
+
+YouTube's caption files, player methods and page markup are YouTube's private
+interfaces and may change without notice; when they do, notes keep their text
+and screenshot and say why they have no line audio or GIF. Nothing of YouTube
+is stored: timelines live in the page's memory and only the MP3, GIF and JPEG
+reach Anki.
+
+### Crunchyroll mining (experimental)
+
+Settings → Advanced → Experimental features → **Crunchyroll mining**
+(`options.experimental.crunchyrollMining`, off by default, listed after Netflix
+mining) gives notes mined from a Crunchyroll subtitle what Netflix mining gives a
+Netflix subtitle: the whole line as the sentence, its own audio for
+`{sentence-audio}`, a looping animation of it for `{gif}` (in the format Anki →
+Video mining selects, AVIF included), and the video paused while a subtitle is
+hovered. It gates only its own site, and every part fails closed as Netflix's
+does. `{screenshot}` is the ordinary viewport picture.
+
+**Subtitles from a user script.** Crunchyroll rarely offers Japanese
+subtitles, so a user script supplies them: the Script Store's **Jimaku
+Player**, which loads Japanese subtitles from jimaku.cc and shows them over
+the video ([user scripts](user-scripts.md)). Hachidori reads nothing of
+Crunchyroll's and requests nothing. A user script that feeds Crunchyroll
+mining keeps this contract with the reader:
+
+- It marks the element that holds its subtitles with `data-hachidori-subtitles`
+  and each line's box inside it with `data-hachidori-subtitle-line`, and
+  anything else it draws over the video (Jimaku Player's button and panel)
+  with `data-hachidori-over-video`.
+- It posts its subtitle file on `document` as a `hachidori-crunchyroll-page`
+  `CustomEvent` whose `detail` is the JSON string `{ kind: "subtitle", movieId,
+  trackId, closedCaptions: false, format: "webvtt", text }`: `movieId` the
+  `/watch/<id>` of the episode the file is for, and `text` WebVTT in the
+  video's own time, with any sync offset of the script's already applied.
+  Posting the same `trackId` again replaces that track, so the script posts
+  again whenever its timing changes.
+- When the reader has no timeline for the episode a lookup is in, it asks once
+  with a `hachidori-crunchyroll-command` event whose `detail` is
+  `{ "type": "resend", "movieId": … }`, and the script posts its file again
+  for that episode. This is how a reader that arrived after the script posted
+  (a page open before the switch went on) gets the timing without a reload.
+
+DOM events cross between the user-script world and the content scripts'
+world, and their `detail` is a JSON string for the same reason as Netflix's
+page events; the reader checks every post's shape, since any script on the page
+can dispatch the same events.
+
+**Scripts.** While the flag is on, `crunchyroll.js` registers two scripts for
+`https://www.crunchyroll.com/*` at `document_start`, top frame only, through
+`site-scripts.js`: `netflix-page.js` in the page's main world, and the
+video-site layer (`netflix-subtitles.js`, `netflix-audio.js`,
+`netflix-content.js`) with `crunchyroll-content.js`, which describes
+Crunchyroll to `createVideoSite` and makes `HDCrunchyroll`. On
+`www.crunchyroll.com` the page script reads no subtitles and leaves the page's
+JSON alone; it replays, plays on, pauses and resumes the player's `<video>`
+(inside `.bitmovinplayer-container`) through the element's own `currentTime`,
+`play()`, `pause()` and `playbackRate`, which Crunchyroll's player follows. A
+page open when the switch went on asks once with `hd_crunchyroll_load`, as
+Netflix's does. `background-crunchyroll.js` is Crunchyroll's instance of the
+worker service in `background-video.js`, for watch addresses with or without a
+language (`/watch/<id>/…`, `/de/watch/<id>/…`), with the recorder frame on
+`hachidori-crunchyroll-recorder`. The manifest needs no new permission:
+`crunchyroll-recorder.html` and the MP3 encoder are web-accessible to
+`https://www.crunchyroll.com/*` only.
+
+**The line and its media.** A subtitle is text inside
+`[data-hachidori-subtitles]`, and its line the `[data-hachidori-subtitle-line]`
+it is in. The observation, cue matching, whole-cue sentence and request field
+work as for Netflix, with `crunchyroll: { cue: { movieId, startMs, endMs } }`
+or `crunchyroll: { unavailable: reason }` (`no-timeline`, `failed`,
+`no-match`, `ambiguous`). Line audio, replays and tab recording are Netflix's.
+A `{gif}` of the line is of the video alone: while the line replays the reader
+hides the user script's subtitles and drawing and everything the player draws
+beside its `<video>` (each child of `.bitmovinplayer-container` that is not the
+video and does not hold it, which covers its controls, title and own
+subtitles), and the recorder crops each frame to the video's picture.
+Crunchyroll's video is protected (Widevine), so the graphics-acceleration
+caveat of Netflix mining applies to the line audio and the animation.
+Hachidori's default popup keybinds use Alt, which Jimaku Player's
+single-letter keys ignore.
+
+Crunchyroll's player markup is Crunchyroll's private interface and may change
+without notice; the user script's contract is Hachidori's. The older player
+that Crunchyroll framed from `static.crunchyroll.com` is not supported. Nothing
+of Crunchyroll is stored: the timeline lives in the page's memory and only the
+line's audio and animation reach Anki.
 
 ## Managed custom dictionary
 
@@ -3886,7 +4379,12 @@ client's validated capability list into request dispatch. For a client without
 v2, a legacy flat Anki write updates only the first Template while preserving
 its identity and the remaining Templates, and a legacy `customLinks` write
 replaces only link buttons while retaining custom Anki buttons. Rich Template
-or custom-button writes from that client fail closed.
+or custom-button writes from that client fail closed. `linked-buttons-v1` adds
+More custom buttons: action and script buttons, icons and Anki buttons' marker
+substitutions in settings writes, and a `buttonId` beside the Template in
+mining requests. A client without it that has v2 saves its custom buttons
+without removing the host's action and script buttons or the icons and
+substitutions of the buttons it keeps.
 
 `extension/sharing-host.js` owns the host socket, retries with the capture
 host's backoff while the worker lives, and keeps a one-minute
@@ -3932,13 +4430,23 @@ host role off. An empty address means this computer on the port set under
 Advanced, which is also what the startup page and Settings → Sharing probe.
 `relayEngineRequest`, `handleWorkerRequest`, `handleUpdatesRequest` and
 `handleAnkiRequest` forward every message in the `FORWARDED_REQUESTS` table
-while linked and return the host's reply verbatim; the storage batches the
+while linked and return the host's reply (memory replies additionally carry
+`memorySource: "host"` for the Settings labels); the storage batches the
 host pushes are written with one `chrome.storage.local` `set()` outside
 `writeLocalState()`, the only other writer of shared keys. At link time the
 install's own six shared values are kept in `sharingLocalState`, the host's
 snapshot takes their place under the live keys, and the engine's
 `hd_state_read` / `hd_state_cas` / `hd_custom_read` / `hd_custom_cas` are served
 from that kept record, so no local generation is judged against the mirror.
+The worker notifies an existing offscreen page with the private
+`hd_engine_link` message. The page disables its recycler and, once startup
+recovery, admitted requests and held backup/download handles have finished,
+terminates the local engine worker. The offscreen page stays for audio and
+clipboard access. Without Worker, it reloads itself to release the in-document
+module. Its initial `hd_engine_config` read waits for sharing restoration and
+includes `linked`, so a linked browser never loads dictionary code or probes
+OPFS. Unlink resumes the local engine; a link during the OPFS probe cancels
+startup. Worker replies from a retired instance cannot reach its replacement.
 Before publishing a new linked route, the worker drains Anki operations admitted
 under the old role—including a linked submission still exporting or transmitting
 client media—and the duplicate-index refresh, then suspends that index. Unlink
@@ -4003,6 +4511,12 @@ configuration and dictionary generation to validate and write the note. A
 confirmed or definitively refused write discards the pending screenshot; an
 uncertain write leaves it for inspection and an explicit retry.
 
+Settings → Advanced shows the installed Hachidori version from
+`chrome.runtime.getManifest().version`, including in embedded hosts. The debug
+report already includes that same manifest version; no setting is stored.
+
+![The installed version at the top of Advanced](assets/issue-752-settings-version.png)
+
 ## Storage ownership
 
 | Data | Owner | Storage |
@@ -4012,6 +4526,7 @@ uncertain write leaves it for inspection and an explicit retry.
 | Revisioned custom-dictionary source text and semantic hash | service worker | `chrome.storage.local` key `customDictionarySource` |
 | Global managed-update schedule and last completed check time | service worker | `chrome.storage.local` key `dictionaryUpdates` |
 | Revisioned words marked as known or ignored for word highlighting | service worker; readers adopt its storage events | `chrome.storage.local` key `wordStatusOverrides` |
+| The manifest version for which an out-of-date service worker last reloaded the extension: a worker whose `BUILD_VERSION` (`build-version.js`) differs from `chrome.runtime.getManifest().version` runs the previous release's cached scripts after an unpacked copy was replaced in place, and reloads once per version (#706) | service worker | `chrome.storage.local` key `staleWorkerReload` |
 | Newest `automaticBackupDays` automatic complete-state snapshots and lookup-statistics rows | service worker; the engine validates referenced immutable dictionary roots during restore and cleanup | `chrome.storage.local` key `automaticBackups`; dictionary blobs remain in shared OPFS or IDBFS generation roots |
 | Sharing configuration: whether this install shares, on which port and whether with other computers, or which host it is linked to | service worker | `chrome.storage.local` key `sharing` |
 | A linked install's own shared values, kept while the live keys mirror the host | service worker; the local engine reads and commits it through the worker | `chrome.storage.local` key `sharingLocalState` |
@@ -4028,6 +4543,19 @@ concurrent writers keep the totals exact without the service worker's storage
 queue. Get debug info asks each live context for its log, which writes what it
 still holds, then reads the ring, so the report has earlier sessions as well as
 entries a context could not save.
+
+The JSON report's `storage.local` inventories every stored key, while
+`configuration` projects every language profile through `reader-options.js`
+to include current defaults, migrations, capability masking and effective pack
+settings alongside the saved values. It records the active language and each
+profile's theme, Custom CSS and userscripts, including disabled packages and
+Script Store versions. `themes` includes the bundled catalogue, source revision,
+palettes and variants; the extension section includes the complete registered
+script descriptors and source, so registration can be compared with the saved
+packages. Configuration and storage share one snapshot. Each probe fails
+independently. Credentials in records and embedded code assignments are
+redacted; personal dictionaries and known/ignored words are summarized in every
+language, and lookup rows, Anki-index rows and backup payloads remain omitted.
 
 The engine holds each loaded dictionary's selected resident files in WebAssembly linear memory once, however many kinds it loads as (Emscripten emulates `mmap` by copying), and that memory never shrinks. Direct OPFS workers default to paged entries (`blobs.bin`) through the existing shared page cache; `options.dictionaryEntryStorage` selects `auto` (OPFS paged, IDBFS resident), `paged`, or `resident` independently of import threading and low-memory recycling; changing the policy restarts the idle worker. Existing stored options adopt `auto` without reimporting dictionaries; media (`media.bin`) is read from the file when `hd_media` asks for it. On direct OPFS an import's high-water mark belongs to the terminated `import-worker.js` instance and is returned to the browser; the engine's heap grows only by the new generation's resident files. On IDBFS the import runs inside the engine, so its high-water mark stays for the life of the engine worker. `hd_memory` reports the heap and each loaded package's resident bytes; Settings → Advanced → Memory shows them, and its **Low memory mode** switch (`options.lowMemoryMode`) makes `offscreen.js` recycle the engine worker once idle after a dictionary change and start it with a two-thread pool that imports single-threaded and loads every package paged: small metadata stays resident, hashes follow the aggregate residency policy, and `blobs.bin` is read through the shared page cache (`engine-recycler.js`, `engine-worker-runtime.js`, `hd_engine_config`, `hdw_add_dict`'s `paged` argument). Any worker loads a package paged when it does not fit in the heap mapped. `options.dictionaryIndexStorage` independently selects resident, paged or automatic hashes on threaded OPFS. Automatic uses one 65 MiB resident budget in normal mode while `options.useLessRamByDefault` is on (off by default), and 32 MiB in Low memory mode. Turning the new switch off retains all hashes in normal mode; explicit resident or paged hash choices override it. The plan is selected before loading or validating packages; paged hashes and entries share the existing 32 MiB cache. Changing either preference uses the same idle recycler without changing entry storage or import threading. IDBFS retains resident hashes. [memory.md](memory.md) explains the model, the readout, the mode's costs and the two failure regimes.
 
@@ -4095,8 +4623,8 @@ and in-flight dictionary commits when leaving Settings.
 | --- | --- |
 | `hd_import` | Import one Yomitan ZIP and return an exact report; optionally validate a built-in catalogue source in the same transaction |
 | `hd_apply_state` | Apply a package change, then compare-and-set it atomically. An unchanged manifest set uses native order only, retaining failed-package diagnostics and skipping load/warmup; other changes load incrementally when verified, otherwise rebuild. The reply's `loadPath` and `hd_status.lastLoadPath` report `order-only`, `incremental`, or `full`. |
-| `hd_lookup` | Run a bounded scan/deinflection lookup |
-| `hd_segment` | Split a batch of text chunks into the words a hover would show, for word highlighting (#520): each chunk's spans carry their candidate headwords, a function-word flag, and a known-words alternative split, in UTF-16 offsets. With `options.personalDictionary: false` the split leaves out words only the personal dictionary has, as a hover does. Unqueued; it serializes one engine turn per chunk and, before each later chunk, lets the messages that reached the engine worker meanwhile take theirs, so a hover's `hd_lookup` runs between chunks, and it stays available during imports. A hover still waits for the chunk being segmented: with Jitendex a line takes about 3 ms at p95 and a 4 KiB chunk about 190 ms (`benchmark/segmentation.mjs`), so callers send a line or a text node per chunk. The reply's `generation` is read after the last chunk and a dictionary commit can land between chunks, so a caller that expects one generation treats a reply carrying another as stale |
+| `hd_lookup` | Run a bounded scan/deinflection lookup. With `firstResults` the reply carries only the head of the same full lookup and `partial: true` when more follow (#811): a reader's new lookup draws that first result, then asks for the whole list, which replaces the view as a replay once the first has painted. A smaller `maxResults` would not do, because the engine orders equally ranked terms differently under a smaller cap |
+| `hd_segment` | Split a batch of text chunks into the words a hover would show, for word highlighting (#520): each chunk's spans carry their candidate headwords, a function-word flag, and a known-words alternative split, in UTF-16 offsets. With `options.personalDictionary: false` the split leaves out words only the personal dictionary has, as a hover does. Unqueued; it serializes one engine turn per chunk and, before each later chunk, lets the messages that reached the engine worker meanwhile take theirs, so a hover's `hd_lookup` runs between chunks, and it stays available during imports. A hover still waits for the chunk being segmented: with Jitendex a line takes about 1.5 ms at p95 and a 4 KiB chunk about 115 ms (`benchmark/segmentation.mjs`), so callers send a line or a text node per chunk. The split's lookups leave out glossary text and pitches, which it never reads. The reply's `generation` is read after the last chunk and a dictionary commit can land between chunks, so a caller that expects one generation treats a reply carrying another as stale |
 | `hd_anki_maturity` | Read whether the first term's expression has a mature card in the selected duplicate-index scope; independent of engine and mutation queues |
 | `hd_anki_word_status` | Read `known`/`learning`/`unknown` for a page's headwords from the first Template's duplicate-index rows held in memory, with their `rowRevision`; never reads storage or contacts Anki, and forwarded to the host while linked |
 | `hd_word_status_override` | Set one headword to `known` or `ignored`, or clear it with `null`, in the revisioned `wordStatusOverrides` record (#520), in the storage queue and without a base revision; forwarded to the host while linked |
@@ -4105,7 +4633,8 @@ and in-flight dictionary commits when leaving Settings.
 | `hd_memory` | Report WASM capacity (`heapBytes`), live/free allocator bytes, combined cache (`pageCacheBytes`) with `entries`/`indexes` activity, requested/actual hash policy, `useLessRamByDefault` and budget, package/kind counts, and each package's hash, other-resident and resident-entry bytes plus actual hash residency; see [memory.md](memory.md) |
 | `hd_memory_total` | Answered by the offscreen document itself, outside the engine queue: `performance.measureUserAgentSpecificMemory()` over the document and its workers, with the engine heap (`heapBytes`, from `hd_memory`) counted once rather than once per engine thread; `bytes` is `null` where the API is unavailable; see [memory.md](memory.md) |
 | `hd_clipboard_read` | The search page's clipboard monitor (#639): from that page only, the worker relays it to the offscreen document, which returns the clipboard's text, at most its first 1,000 characters after any leading spaces; never forwarded to a linked browser's host |
-| `hd_engine_config` | Read `options.lowMemoryMode`, `options.dictionaryEntryStorage`, `options.dictionaryIndexStorage` and `options.useLessRamByDefault` for the offscreen document (its sender only) before it creates the engine worker; the service worker pushes the same message to the document when a stored option changes |
+| `hd_engine_config` | Read `options.lowMemoryMode`, `options.dictionaryEntryStorage`, `options.dictionaryIndexStorage` and `options.useLessRamByDefault` from the engine's own saved state, plus the restored `linked` role, for the offscreen document (its sender only) before it creates the engine worker; the service worker pushes option changes to the document |
+| `hd_engine_link` | Private service-worker push to the existing offscreen document: suspend the local engine after admitted work settles while linked, or resume it on Unlink; never creates an offscreen document and is refused from pages |
 | `hd_reload` | Reload enabled dictionaries from persisted metadata |
 | `hd_remove` | Stage a package's files, commit its removal, then delete the staged copy |
 | `hd_state_read` | Read revisioned dictionary state through the service worker |
@@ -4123,9 +4652,13 @@ and in-flight dictionary commits when leaving Settings.
 | `hd_updates_install` | Recheck and install the requested available managed packages |
 | `hd_sharing_status`, `hd_sharing_host_enable`, `hd_sharing_host_disable` | Report the sharing state (connection, dictionaries, the network listener and its addresses, linked browsers), or start and stop this install's connection to Anki's relay with a port and the network preference |
 | `hd_sharing_client_probe`, `hd_sharing_client_link`, `hd_sharing_client_unlink` | Ask what shares itself at an address (empty: this computer), link this install to it (turning its own hosting off, keeping its own state aside and mirroring the host's), or unlink and restore |
-| `hd_anki_screenshot_discard` | Release the held capture (a screenshot, or a recorded Netflix line) whose token a reader abandoned; answered locally when linked |
-| `hd_netflix_capture_start`, `hd_netflix_capture_finish`, `hd_netflix_capture_cancel` | Experimental Netflix mining: from the asking Netflix player document only, start a tab recording of its cue in the tab's recorder frame, finish it into a held WAV and GIF for the note's mapped fields, or cancel it; the worker drives the frame over its `hachidori-netflix-recorder` port ([Netflix mining](#netflix-mining-experimental)) |
+| `hd_anki_screenshot_discard` | Release the held capture (a screenshot, or a recorded Netflix, YouTube or Crunchyroll line) whose token a reader abandoned; answered locally when linked |
+| `hd_netflix_capture_start`, `hd_netflix_capture_finish`, `hd_netflix_capture_cancel` | Experimental Netflix mining: from the asking Netflix player document only, start a tab recording of its cue in the tab's recorder frame, finish it into a held MP3 and GIF for the note's mapped fields, or cancel it; the worker drives the frame over its `hachidori-netflix-recorder` port ([Netflix mining](#netflix-mining-experimental)) |
 | `hd_netflix_load` | Experimental Netflix mining, switch on: add the Netflix scripts to the asking top-frame `www.netflix.com` document, which was open before the switch went on and so has the reader without them |
+| `hd_youtube_capture_start`, `hd_youtube_capture_finish`, `hd_youtube_capture_cancel`, `hd_youtube_line_audio` | YouTube mining: as the Netflix requests, from the asking top-frame `www.youtube.com` document, with the GIF cropped to the video; the recorder frame connects on `hachidori-youtube-recorder` ([YouTube mining](#youtube-mining)) |
+| `hd_youtube_load` | YouTube mining, switch on: add the YouTube scripts to the asking top-frame `www.youtube.com` document, which was open before the switch went on |
+| `hd_crunchyroll_capture_start`, `hd_crunchyroll_capture_finish`, `hd_crunchyroll_capture_cancel`, `hd_crunchyroll_line_audio` | Experimental Crunchyroll mining: as the Netflix requests, from the asking top-frame Crunchyroll watch document, with the GIF cropped to the video; the recorder frame connects on `hachidori-crunchyroll-recorder` ([Crunchyroll mining](#crunchyroll-mining-experimental)) |
+| `hd_crunchyroll_load` | Experimental Crunchyroll mining, switch on: add the Crunchyroll scripts to the asking top-frame `www.crunchyroll.com` document, which was open before the switch went on |
 
 ## Build outputs
 
@@ -4148,3 +4681,14 @@ custom source compilation and restart durability, service-worker idling,
 bounded concurrency, and transactional replacement recovery.
 
 The browser benchmark records import-to-first-valid-lookup, steady lookup, full-process restoration, process-tree resources, exact storage manifests, and input/runtime hashes. The cross-engine benchmark adds production-path adapters for Yomitan and JL under one rotating schedule; see [Benchmarks](../benchmark/README.md).
+
+### Deleted Anki note repair
+
+`inspectAnkiNoteIds` recognizes the empty-object placeholder AnkiConnect returns
+for a missing `notesInfo` ID and reports the cached row stale, allowing Overwrite
+to re-query it and return to Add. Nonempty malformed details remain errors.
+For a custom first-field identity without a directly mapped expression,
+`browse` cannot repair a word-index row: it checks supplied note IDs with an
+exact live `findNotes` query, then opens only the surviving IDs. If none survive,
+it returns `opened: false` so the existing reader controller retires View and
+rechecks Add. No collection-wide cache clear is required.

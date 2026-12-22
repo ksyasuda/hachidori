@@ -16,6 +16,7 @@ import { describe } from "node:test";
 import { createContext, runInContext } from "node:vm";
 import {
   buildLongKeyZip,
+  buildTitledZip,
   EXPECTED,
   LONG_KEY_LENGTH,
   LONG_KEY_PHRASE,
@@ -200,20 +201,20 @@ async function checkReaderOptionsTransport(pageChrome, storage) {
     const explicit = reader.projectStoredOptions({ modifier: "alt", lookupMode: "hover", activationKey: "K" });
     const legacyPatch = reader.validateOptionsPatch({ modifier: "shift" });
     const invalidActivation = [
-      { hoverEnabled: 1 }, { lookupMode: "always" }, { activationKey: "not a key" },
-      { activationKey: "mouse2" }, { activationKey: "Mouse3" }, { activationKey: "mousemiddle" },
+      { hoverEnabled: 1 }, { lookupMode: "always" }, { activationKey: "" },
+      { activationKey: 1 }, { activationKey: "mousemiddle" },
       { popupHideDelayMs: -1 }, { popupHideDelayMs: 5001 },
       { hidePopupOnCursorExit: 1 }, { hidePopupOnCursorExitDelayMs: -1 }, { hidePopupOnCursorExitDelayMs: 5001 },
     ].every((patch) => {
       try { reader.validateOptionsPatch(patch); return false; } catch { return true; }
     });
     // Yomitan's bit-index names are not Hachidori's: `mouse2` does not become a button.
-    const buttons = ["MouseMiddle", "MouseBack", "MouseForward"];
+    const buttons = ["MouseRight", "MouseMiddle", "MouseBack", "MouseForward"];
     const buttonActivation = buttons.every(key => reader.normaliseOptions({ activationKey: key }).activationKey === key
         && reader.validateOptionsPatch({ activationKey: key }).activationKey === key)
-      && ["mouse2", "Mouse3", "Middle"].every(key => reader.normaliseOptions({ activationKey: key }).activationKey === "Shift")
+      && ["mouse2", "Mouse3", "Middle"].every(key => !reader.ACTIVATION_BUTTONS.has(reader.normaliseOptions({ activationKey: key })))
       && JSON.stringify(buttons.map(reader.activationLabel))
-        === JSON.stringify(["the middle mouse button", "the Back mouse button", "the Forward mouse button"])
+        === JSON.stringify(["the right mouse button", "the middle mouse button", "the Back mouse button", "the Forward mouse button"])
       && reader.activationLabel("Shift") === "Shift";
     check("reader activation options migrate legacy modes without competing policies and validate new fields",
       plain.hoverEnabled === true && plain.lookupMode === "hover" && plain.activationKey === "Shift"
@@ -1096,6 +1097,25 @@ describe("engine: boot and import", () => {
         && memory.heapBytes >= memory.dictionaries[0].bytes,
       JSON.stringify({ memory, residentFileBytes }),
     );
+  });
+
+  step("a declared occurrence list holding ranks imports as rank-based", async () => {
+    // #684: a generator labelled rank lists occurrence-based. Only the top word
+    // has 1 in a rank list, while words seen once fill much of a real count.
+    const freqRows = value => Array.from({ length: 200 }, (_, index) =>
+      [`頻度${index}`, "freq", { value: value(index), displayValue: String(value(index)) }]);
+    const lists = [["Mislabelled ranks", index => index + 1], ["Real counts", index => Math.max(1, 100 - index)]];
+    for (const [title, value] of lists) {
+      const imported = await request("hd_import", { blobUrl: createObjectURL(buildTitledZip(title, {
+        frequencyMode: "occurrence-based", termMeta: freqRows(value) })), fileName: `${title}.zip`, lowRam: false });
+      check(`${title} imports`, imported.ok === true, JSON.stringify(imported));
+    }
+    const { dictionaries } = await storedDictionaryState();
+    const modes = lists.map(([title]) => dictionaries.find(dictionary => dictionary.title === title)?.frequencyMode);
+    equal("ranks are stored as rank-based and real counts keep occurrence-based", modes, ["rank-based", "occurrence-based"]);
+    for (const [title] of lists) {
+      await request("hd_remove", { id: dictionaries.find(dictionary => dictionary.title === title)?.id, title });
+    }
   });
 
   step("long keys and hd_segment", async () => {

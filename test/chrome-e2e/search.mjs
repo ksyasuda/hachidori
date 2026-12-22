@@ -268,11 +268,37 @@ describe("search page", () => {
     const pastedPage = await pageState(searchTab);
     await searchFor(searchTab, "ぬるぽ");
     const missed = await popup.waitForVisible(15_000, state => state.text.includes("No definition found"));
-    check("a key typed elsewhere on the search page goes into its box, Ctrl+U clears it, text pasted outside it is searched, and a miss says so in the results area",
-      typed.focused && typed.value === "食べたかったa" && cleared.focused && cleared.value === ""
+    check("a key typed elsewhere on the search page goes into its box, as kana, Ctrl+U clears it, text pasted outside it is searched, and a miss says so in the results area",
+      typed.focused && typed.value === "食べたかったあ" && cleared.focused && cleared.value === ""
         && pasted !== null && pasted.plain.includes("漢字") && pastedPage.value === "漢字" && pastedPage.query === "漢字"
         && missed !== null && fills(await popup.rect(), (await pageState(searchTab)).area),
       JSON.stringify({ typed, cleared, pasted: pasted?.plain.slice(0, 120), pastedPage, missed: missed?.text.slice(0, 120) }));
+
+    // Convert romaji to kana (#769), on by default: letters typed into the box
+    // become kana as they go in, an n before the caret waits for the next
+    // letter until Enter, and off they stay as typed.
+    const typeInBox = async (text) => {
+      await frame.$eval("#search-input", (box) => { box.value = ""; box.focus(); });
+      await searchTab.keyboard.type(text);
+      return (await pageState(searchTab)).value;
+    };
+    const romaji = await typeInBox("taberu");
+    await searchTab.keyboard.press("Enter");
+    const romajiResult = await popup.waitForVisible(15_000, state => state.plain.includes("食べる") && state.text.includes("to eat"));
+    const romajiQuery = (await pageState(searchTab)).query;
+    await screenshot(searchTab, "search-romaji");
+    const waitingN = await typeInBox("kan");
+    await searchTab.keyboard.press("Enter");
+    const endedN = await pageState(searchTab);
+    await writeOptions({ searchRomajiConversion: false });
+    await frame.waitForFunction(async () => (await chrome.storage.local.get("options")).options.searchRomajiConversion === false,
+      { polling: 100, timeout: 10_000 });
+    const literal = await typeInBox("taberu");
+    await writeOptions({ searchRomajiConversion: true });
+    check("Convert romaji to kana is on: taberu typed into the box shows たべる and Enter searches it, an n before the caret waits until Enter makes it ん, and switched off, letters stay as typed",
+      romaji === "たべる" && romajiResult !== null && romajiQuery === "たべる" && waitingN === "かn"
+        && endedN.query === "かん" && endedN.value === "かん" && literal === "taberu",
+      JSON.stringify({ romaji, romajiResult: romajiResult?.plain.slice(0, 60), romajiQuery, waitingN, endedN, literal }));
 
     await searchFor(searchTab, "食べる");
     await popup.waitForVisible(15_000, state => state.plain.includes("食べる") && state.text.includes("to eat"));
@@ -442,6 +468,64 @@ describe("search page", () => {
       evidence.searched && evidence.keptOff && evidence.definitionOff && !evidence.childOff
         && evidence.queryOn && evidence.definitionOn && evidence.childOn && evidence.keptDrag
         && evidence.selected === fixture.query,
+      JSON.stringify(evidence));
+  });
+
+  // search.html draws its switches over the frame, so a child popup opened
+  // above its word in a short window would lie under them (#808). They give
+  // way while one covers their place, and come back once it closes.
+  step("a child popup over the search page's switches", async () => {
+    const fixture = nestedLinksFixture();
+    await installMediaArchive(page, fixture.archive);
+    const tab = await browser.newPage();
+    tab.on("pageerror", e => diagnostics.push(`[search] pageerror: ${e.message}`));
+    let evidence;
+    try {
+      await writeOptions({ lookupMode: "activationSticky", searchClickLookup: true, popupHeightPx: 300 });
+      await tab.setViewport({ width: 800, height: 400 });
+      await tab.goto(searchUrl(), { waitUntil: "load" });
+      const frame = await searchFrame(tab);
+      await frame.waitForFunction(() => !document.getElementById("search-submit").disabled,
+        { polling: 100, timeout: 15_000 });
+      const popup = await popupReader(tab, 0, frameUrl());
+      const child = await popupReader(tab, 1, frameUrl());
+      await searchFor(tab, fixture.query);
+      const searched = await popup.waitForVisible(15_000, state => state.plain.includes("A linked definition."));
+      const hit = await popup.definitionTextRect(fixture.child);
+      await tab.mouse.click(hit.rect.x + hit.rect.width / 2, hit.rect.y + hit.rect.height / 2);
+      const opened = await child.waitForVisible(15_000, state => state.plain.includes("The referenced entry."));
+      // What lies at the switch's centre: in search.html, and in the frame,
+      // where the switch's copy is invisible and a popup is its host.
+      const atSwitch = async () => {
+        const place = await tab.evaluate(() => {
+          const label = document.getElementById("search-clipboard").closest("label");
+          const { x, y, width, height } = label.getBoundingClientRect();
+          return { x: x + width / 2, y: y + height / 2, shown: getComputedStyle(label).visibility === "visible" };
+        });
+        const popupThere = await frame.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.localName
+          === "hachidori-host", place);
+        return { shown: place.shown, popupThere };
+      };
+      await tab.waitForFunction(() => getComputedStyle(document.getElementById("search-clipboard")).visibility === "hidden",
+        { polling: 100, timeout: 5_000 }).catch(() => {});
+      const covered = await atSwitch();
+      await screenshot(tab, "search-child-over-switches");
+      await tab.keyboard.press("Escape");
+      const closed = await child.waitForHidden();
+      await tab.waitForFunction(() => getComputedStyle(document.getElementById("search-clipboard")).visibility === "visible",
+        { polling: 100, timeout: 5_000 }).catch(() => {});
+      evidence = { searched: searched !== null, opened: opened !== null, covered, closed, uncovered: await atSwitch() };
+    } finally {
+      await writeOptions({ searchClickLookup: false, lookupMode: originalOptions.lookupMode ?? "hover",
+        popupHeightPx: originalOptions.popupHeightPx ?? 420 });
+      const removed = await page.evaluate(title => chrome.runtime.sendMessage({
+        target: "hoshidicts-offscreen", type: "hd_remove", title }), fixture.title);
+      if (!removed.ok) throw new Error(removed.error);
+      await tab.close();
+    }
+    check("a child popup that covers the search page's switches hides them until it closes",
+      evidence.searched && evidence.opened && evidence.covered.popupThere && !evidence.covered.shown
+        && evidence.closed && !evidence.uncovered.popupThere && evidence.uncovered.shown,
       JSON.stringify(evidence));
   });
 
@@ -619,20 +703,47 @@ describe("search page", () => {
       }
     };
     let blocked, allowed, onPage = false;
+    const userScripts = javascript => [{ id: "search-page-check", name: "Search page check", enabled: true, javascript, css: "" }];
     try {
-      await writeOptions({ customPopupJavascript: script });
+      await writeOptions({ userScripts: userScripts(script) });
       blocked = await searched();
       await allowUserScripts(true);
       // The worker registers the saved script when the options next change,
       // for pages opened from then on.
-      await writeOptions({ customPopupJavascript: `${script}\n` });
+      await writeOptions({ userScripts: userScripts(`${script}\n`) });
       for (let attempt = 0; attempt < 10 && !onPage; attempt += 1) onPage = await read();
       allowed = await searched();
+      // YouTube's live chat has its own reader and popup inside an iframe (#729).
+      const tab = await browser.newPage();
+      try {
+        await tab.goto(pageUrl, { waitUntil: "load" });
+        await tab.evaluate(src => {
+          const frame = document.createElement("iframe");
+          frame.id = "script-frame";
+          frame.src = src;
+          frame.style.cssText = "width: 760px; height: 420px";
+          document.body.prepend(frame);
+        }, new URL("frame", pageUrl).href);
+        const frame = await (await tab.$("#script-frame")).contentFrame();
+        await frame.waitForSelector("#frame-verb");
+        await frame.waitForFunction(() => document.documentElement.dataset.customScript === "ran");
+        const box = await (await frame.$("#frame-verb")).boundingBox();
+        await tab.mouse.move(box.x + box.width * 0.15, box.y + box.height / 2);
+        const reached = await popupRoot(tab, frame.url()).waitFor(root => {
+          const popup = root.querySelector(".gsm-hoshidicts-popup");
+          return popup && !popup.hidden && popup.dataset.customScript === "reached"
+            ? { mode: root.mode, exposed: root.host.shadowRoot !== null } : null;
+        });
+        check("user scripts run in a chat frame and customize its closed popup without exposing it to the page",
+          reached.mode === "closed" && reached.exposed === false, JSON.stringify(reached));
+      } finally {
+        await tab.close();
+      }
     } finally {
-      await writeOptions({ customPopupJavascript: originalOptions.customPopupJavascript });
+      await writeOptions({ userScripts: originalOptions.userScripts ?? [] });
       await allowUserScripts(false);
     }
-    check("Custom JavaScript runs on the search page, where it reaches the docked result, only once Chrome allows user scripts, as on web pages",
+    check("A user script's JavaScript runs on the search page, where it reaches the docked result, only once Chrome allows user scripts, as on web pages",
       blocked.shown && blocked.page === null && blocked.popup === null
         && allowed.shown && allowed.page === "ran" && allowed.popup === "reached" && onPage,
       JSON.stringify({ blocked, allowed, onPage }));

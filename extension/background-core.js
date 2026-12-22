@@ -27,8 +27,8 @@ import { mergeDictionaryView, profileLanguages } from "./profile-state.js";
 const {
   ANKI_TEMPLATE_CONFIG_KEYS, DEFAULT_OPTIONS, ankiTemplateConfig, normaliseDictionarySelections, normaliseOptions, projectStoredOptions,
   validateOptionsPatch, JAPANESE_PROFILE_ID, hasProfiles, hasDictionaryProfiles, profiles: optionProfiles,
-  applyOptionsPatch, applyPackSettingsPatch, projectDictionaryState, languageDescriptor, packSettingValue,
-  LANGUAGE_SELECTION_KEY, normaliseLanguageSelection,
+  applyOptionsPatch, applyPackSettingsPatch, applyProfileNamePatch, projectDictionaryState, languageDescriptor, packSettingValue,
+  LANGUAGE_SELECTION_KEY, normaliseLanguageSelection, normaliseProfileRules,
 } = globalThis.HDReaderOptions;
 const { normaliseExternalUrl } = globalThis.HDExternalLinks;
 const { pruneGroupMemberships } = globalThis.HDDictionaryGroups;
@@ -40,6 +40,8 @@ const UPDATE_TARGET = "hachidori-updates";
 const AUDIO_TARGET = "hachidori-audio";
 const SETUP_TARGET = "hachidori-setup";
 const PAGE_ZOOM_TARGET = "hachidori-page-zoom";
+// An overlay reader's request for its page's user scripts (custom-javascript.js).
+const PAGE_USER_SCRIPTS_TARGET = "hachidori-page-user-scripts";
 // The search page's clipboard monitor (#639), as search-clipboard.js names it.
 const CLIPBOARD_TARGET = "hachidori-clipboard";
 const BACKUP_LIFECYCLE_PORT = "hachidori-backup-settings";
@@ -324,6 +326,7 @@ function optionsRevision(options) {
 // ---------------------------------------------------------------------------
 
 const DICTIONARY_STATE_PROFILES_SCHEMA_VERSION = 2;
+const LANGUAGE_CODE = /^[a-z]{2,3}$/u;
 const GLOBAL_OPTIONS = new Set(globalThis.HDReaderOptions.GLOBAL_OPTION_KEYS);
 const NO_JAPANESE_PROFILE = globalThis.HDReaderOptions.PROFILE_MESSAGES.noJapaneseProfile;
 const PROFILE_REMOVED = globalThis.HDReaderOptions.PROFILE_MESSAGES.profileRemoved;
@@ -361,10 +364,12 @@ function withPrunedProfileSelections(record, profileId, view) {
 function profileOptionsWriteResult(message, patch, state, storedOptions) {
   const revision = optionsRevision(storedOptions);
   if (message.baseRevision !== revision) return optionsWriteConflict(message, applyOptionsPatch(storedOptions, {}));
-  const globalOnly = Object.keys(patch).every(key => GLOBAL_OPTIONS.has(key)) && message.packSettings === undefined;
+  const globalOnly = Object.keys(patch).every(key => GLOBAL_OPTIONS.has(key)) && message.packSettings === undefined
+    && message.profileName === undefined;
   const profileId = globalOnly ? null : requestProfileId(message, storedOptions);
   let options = applyOptionsPatch(storedOptions, patch, profileId ?? JAPANESE_PROFILE_ID);
   if (message.packSettings !== undefined) options = applyPackSettingsPatch(options, message.packSettings, profileId);
+  if (message.profileName !== undefined) options = applyProfileNamePatch(options, message.profileName, profileId);
   if (profileId !== null && state !== null) {
     options = withPrunedProfileSelections(options, profileId, projectDictionaryState(state, profileId));
   }
@@ -609,6 +614,7 @@ function optionsWriteResult(message, patch, state, storedOptions) {
   // declares no settings of its own.
   if (message.profileId !== undefined) requestProfileId(message, storedOptions);
   if (message.packSettings !== undefined) applyPackSettingsPatch(storedOptions, message.packSettings, JAPANESE_PROFILE_ID);
+  if (message.profileName !== undefined) applyProfileNamePatch(storedOptions, message.profileName, JAPANESE_PROFILE_ID);
   const revision = optionsRevision(storedOptions);
   const current = { ...projectStoredOptions(storedOptions), revision };
   if (message.baseRevision !== revision) return optionsWriteConflict(message, current);
@@ -663,14 +669,15 @@ export {
   ANKI_TEMPLATE_CONFIG_KEYS, DEFAULT_OPTIONS, ankiTemplateConfig, normaliseOptions, projectStoredOptions,
   validateOptionsPatch, normaliseExternalUrl, pruneGroupMemberships, WORD_STATUS_OVERRIDES_KEY,
   normaliseWordStatusOverrides, withWordStatusOverride, OFFSCREEN_DOCUMENT, TARGET, UPDATE_TARGET, AUDIO_TARGET,
-  SETUP_TARGET, PAGE_ZOOM_TARGET, BACKUP_LIFECYCLE_PORT, WORKER_TARGET, DICTIONARY_STATE_KEY, OPTIONS_KEY,
-  CLIPBOARD_TARGET, searchPageSender,
+  SETUP_TARGET, PAGE_ZOOM_TARGET, PAGE_USER_SCRIPTS_TARGET, BACKUP_LIFECYCLE_PORT, WORKER_TARGET, DICTIONARY_STATE_KEY,
+  OPTIONS_KEY, CLIPBOARD_TARGET, searchPageSender,
   UPDATE_SETTINGS_KEY, engineSender, ankiSettingsSender, writeLocalState, sleep, ensureOffscreen, relay,
   readDictionaryStorage, normaliseDictionarySelections, assertDictionaryState, assertOrdinaryCustomTransition,
   assertCustomDictionaryCasRequest, dictionaryCommit, optionsRevision, removeLegacyDictionaryRows, startupSender,
   readerPageSender, optionsWriteConflict, optionsWriteResult, serialiseStorage, workerReply, checkedOptionsResult, failureReply,
-  JAPANESE_PROFILE_ID, DICTIONARY_STATE_PROFILES_SCHEMA_VERSION, NO_JAPANESE_PROFILE, PROFILE_REMOVED, hasProfiles, hasDictionaryProfiles,
+  JAPANESE_PROFILE_ID, DICTIONARY_STATE_PROFILES_SCHEMA_VERSION, LANGUAGE_CODE, NO_JAPANESE_PROFILE, PROFILE_REMOVED, hasProfiles, hasDictionaryProfiles,
   optionProfiles, applyOptionsPatch, projectDictionaryState, profileError, requestProfileId, profileLanguages,
   assertPersonalPlacement, assertOrdinaryPersonalTransition, assertProfileDictionaryState, profileDictionaryCommit,
   profileViewCommit, updateLookupProfiles, languageDescriptor, LANGUAGE_SELECTION_KEY, normaliseLanguageSelection,
+  normaliseProfileRules,
 };

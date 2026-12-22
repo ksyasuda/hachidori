@@ -149,7 +149,7 @@ async function sharingHostStage() {
       && JSON.stringify(listening.sharing.clients[0].capabilities) === JSON.stringify(["linked-anki-v1"])
       && listening.sharing.clients[0].address === "127.0.0.1" && listening.sharing.clients[0].local === true
       && hello?.kind === "hello" && hello.protocol === 1 && hello.version === "0.0.0-smoke" && hello.name === "another browser" && hello.dictionaryCount === 1
-      && JSON.stringify(hello.capabilities) === JSON.stringify(["linked-anki-v1", "linked-anki-v2", "hoshidicts-api-v1", "linked-import-v1"])
+      && JSON.stringify(hello.capabilities) === JSON.stringify(["linked-anki-v1", "linked-anki-v2", "linked-buttons-v1", "hoshidicts-api-v1", "linked-import-v1", "mcp-configuration-v1"])
       && JSON.stringify(Object.keys(hello.snapshot).sort()) === JSON.stringify(["customDictionarySource", "dictionaryState", "dictionaryUpdates", "lookupStats", "options",
         "wordStatusOverrides"])
       && hello.snapshot.options === null,
@@ -322,6 +322,41 @@ async function sharingHostStage() {
       && /Update the linked Hachidori/u.test(legacyRichReply.response.error)
       && JSON.stringify(storage.raw.get("options")) === beforeRichWrite,
     JSON.stringify({ legacyLinksReply, legacyAnkiReply, legacyRichReply, afterLegacyLinks, afterLegacyAnki }));
+
+  // A reader with Templates and custom buttons but not More custom buttons
+  // (linked-anki-v2 without linked-buttons-v1) saves the buttons it knows.
+  const moreButtons = { ...storage.raw.get("options"), revision: storage.raw.get("options").revision + 1,
+    customButtons: [
+      { id: "host-view", type: "action", label: "View in Anki", action: "viewNotes", argument: "", icon: "book-search" },
+      { id: "host-link-a", type: "link", label: "A", url: "https://a.example/%w", icon: "search" },
+      { id: "host-kana", type: "anki", label: "Kana", templateId: "word-template", markers: { expression: "reading" } },
+      { id: "host-speak", type: "script", label: "Speak" },
+    ] };
+  await storage.api().local.set({ options: moreButtons });
+  socket.receive({ kind: "client-open", clientId: "client-2", origin: "chrome-extension://olderbrowser", address: "127.0.0.1" });
+  socket.receive({ kind: "client-text", clientId: "client-2", text: JSON.stringify({ kind: "hello", protocol: 1,
+    version: "0.5.2", name: "Older", capabilities: ["linked-anki-v1", "linked-anki-v2"] }) });
+  const toOlder = () => socket.sent.filter(frame => frame.kind === "send" && frame.clientId === "client-2")
+    .map(frame => JSON.parse(frame.text));
+  await settle(() => toOlder().some(frame => frame.kind === "hello"));
+  socket.receive({ kind: "client-text", clientId: "client-2", text: JSON.stringify({ kind: "request", id: "older-buttons",
+    message: { target: "hoshidicts-worker", type: "hd_options_write", requestId: "older-buttons-write",
+      baseRevision: moreButtons.revision, options: { customButtons: [
+        { id: "host-kana", type: "anki", label: "Kana card", templateId: "word-template" },
+        { id: "older-link", type: "link", label: "New", url: "https://new.example/%w" },
+        { id: "host-link-a", type: "link", label: "A", url: "https://a.example/%w" },
+      ] } } }) });
+  await settle(() => toOlder().some(frame => frame.kind === "reply" && frame.id === "older-buttons"));
+  const olderReply = toOlder().find(frame => frame.kind === "reply" && frame.id === "older-buttons");
+  const afterOlder = storage.raw.get("options").customButtons;
+  check("an older linked reader's button list keeps the host's action and script buttons, icons and marker substitutions",
+    olderReply.response?.ok === true && JSON.stringify(afterOlder) === JSON.stringify([
+      { id: "host-view", type: "action", label: "View in Anki", action: "viewNotes", argument: "", icon: "book-search" },
+      { id: "host-kana", type: "anki", label: "Kana card", templateId: "word-template", markers: { expression: "reading" } },
+      { id: "older-link", type: "link", label: "New", url: "https://new.example/%w" },
+      { id: "host-speak", type: "script", label: "Speak" },
+      { id: "host-link-a", type: "link", label: "A", url: "https://a.example/%w", icon: "search" },
+    ]), JSON.stringify({ olderReply, afterOlder }));
 
   const currentOptions = storage.raw.get("options");
   const setupBase = globalThis.HDReaderOptions.DEFAULT_ANKI_TEMPLATE;
@@ -550,6 +585,13 @@ async function sharingClientStage() {
     ['lookupStats:"local-gen":["猫","ねこ"]']: localRow,
   });
   storage.sets.length = 0;
+  const engineLinks = [];
+  bus.addListener("linked-engine-lifecycle", (message, _sender, sendResponse) => {
+    if (message.type !== "hd_engine_link" || !message.relayed) return false;
+    engineLinks.push(message.linked);
+    sendResponse({ ok: true });
+    return true;
+  });
   loadBackgroundScript({ chrome, console, setTimeout, clearTimeout, Promise, Error, WebSocket: FakeSharingSocket,
     createAnkiWorkerService: () => localAnkiService });
   const settle = async (predicate = () => false) => {
@@ -621,14 +663,15 @@ async function sharingClientStage() {
   const mirrorSet = storage.sets.find(keys => keys.includes("dictionaryState") && keys.includes("options") && keys.includes("lookupStats"));
   check("linking keeps this install's shared state aside and mirrors the host's snapshot in one write",
     probe.url === "ws://127.0.0.1:9100/link" && probe.sent[0]?.kind === "hello"
-      && JSON.stringify(probe.sent[0]?.capabilities) === JSON.stringify(["linked-anki-v1", "linked-anki-v2"]) && probe.readyState === 3
+      && JSON.stringify(probe.sent[0]?.capabilities) === JSON.stringify(["linked-anki-v1", "linked-anki-v2", "linked-buttons-v1"]) && probe.readyState === 3
       && socket.sent[0]?.kind === "hello" && socket.sent[0].protocol === 1
-      && JSON.stringify(socket.sent[0]?.capabilities) === JSON.stringify(["linked-anki-v1", "linked-anki-v2"])
+      && JSON.stringify(socket.sent[0]?.capabilities) === JSON.stringify(["linked-anki-v1", "linked-anki-v2", "linked-buttons-v1"])
       && linkedReply.ok === true && linkedReply.sharing.client.linked === true && linkedReply.sharing.client.address === "ws://127.0.0.1:9100/link"
       && linkedReply.sharing.client.display === "this computer"
       && linkedStatus.sharing.client.connected === true && linkedStatus.sharing.client.host?.name === "Chrome"
       && JSON.stringify(linkedStatus.sharing.client.host?.capabilities) === JSON.stringify(["linked-anki-v1", "linked-anki-v2"])
       && linkedReply.sharing.enabled === false && hostBack.readyState === 3 && storage.raw.get("sharing")?.host?.enabled === false
+      && JSON.stringify(engineLinks) === "[true]"
       && linkWaitedForLocalAnki && localStatusReply.available === true
       && JSON.stringify(storage.raw.get("sharingLocalState")) === JSON.stringify({ dictionaryState: localState, options: { hoverEnabled: true, revision: 3 },
         customDictionarySource: null, dictionaryUpdates: null, lookupStats: localStats, wordStatusOverrides: null })
@@ -864,13 +907,25 @@ async function sharingClientStage() {
       && setup.outcome.model === "Basic" && setup.outcome.deck === "Default",
     JSON.stringify({ forwardedDiscovery, discovered, forwardedSetup, setup }));
 
-  // This install's own engine keeps its pre-link state.
+  // In-flight local work retains its pre-link state; cold startup sees the
+  // linked role and memory replies identify the remote host.
+  const engineConfig = await bus.sendMessage("sharing-client-engine", { target: "hoshidicts-worker", type: "hd_engine_config" }, engineSender);
+  const memoryReplies = [];
+  for (const type of ["hd_memory", "hd_memory_total"]) {
+    const before = socket.requests().length;
+    const pending = send(type, {}, "hoshidicts-offscreen");
+    await settle(() => socket.requests().length > before);
+    socket.receive({ kind: "reply", id: socket.requests().at(-1).id, response: { ok: true, bytes: 1024, heapBytes: 1024 } });
+    memoryReplies.push(await pending);
+  }
   const engineRead = await bus.sendMessage("sharing-client-engine", { target: "hoshidicts-worker", type: "hd_state_read", requestId: "engine-read" }, engineSender);
   const engineCas = await bus.sendMessage("sharing-client-engine", { target: "hoshidicts-worker", type: "hd_state_cas", requestId: "engine-cas",
     baseRevision: 2, dictionaries: [{ ...localDictionary, enabled: false }], groups: [] }, engineSender);
   const cleanup = await bus.sendMessage("sharing-client-engine", { target: "hoshidicts-worker", type: "hd_lookup_stats_cleanup", requestId: "engine-cleanup" }, engineSender);
   check("a linked install's engine reads and commits the state it had before linking, never the mirror",
     engineRead.ok === true && engineRead.state?.revision === 2 && engineRead.state.dictionaries[0].id === "local-id"
+      && engineConfig.ok === true && engineConfig.linked === true
+      && memoryReplies.every(reply => reply.ok && reply.memorySource === "host" && reply.heapBytes === 1024)
       && engineCas.ok === true && engineCas.state.revision === 3 && engineCas.state.dictionaries[0].enabled === false
       && storage.raw.get("sharingLocalState").dictionaryState.revision === 3
       && storage.raw.get("dictionaryState").revision === 7 && storage.raw.get("dictionaryState").dictionaries[0].id === "host-id"
@@ -927,6 +982,7 @@ async function sharingClientStage() {
   const restoredStats = storage.raw.get("lookupStats");
   check("unlinking restores this install's own state with newer revisions and removes the host's lookup rows",
     unlinked.ok === true && unlinked.sharing.client.linked === false
+      && JSON.stringify(engineLinks) === "[true,false]"
       && restoredState.revision === 8 && restoredState.dictionaries[0].id === "local-id" && restoredState.dictionaries[0].enabled === false
       && restoredOptions.revision === 4 && restoredOptions.hoverEnabled === true
       && restoredStats.generation === "local-gen" && restoredStats.revision === 42

@@ -33,8 +33,10 @@ linear memory and copying the bytes in. Five things follow:
   engine reads a file from OPFS (or IDBFS) when a popup or an Anki export asks
   for it, and the popup caches what it shows.
 - **Linear memory never shrinks.** Importing a dictionary unzips it, builds its
-  indexes and, on the threaded engine, runs an eight-thread worker group. On
-  direct OPFS that work happens in a separate import worker that is terminated
+  indexes and, on the threaded engine, runs an eight-thread worker group. The
+  importer reads the archive's entries as it needs them instead of mapping the
+  whole archive into the heap. On direct OPFS that work happens in a separate
+  import worker that is terminated
   afterwards, so its peak is returned to the browser and the engine's heap grows
   only by the new dictionary's resident files and shared page cache; on IDBFS
   (Electron) the import runs inside the engine and the memory that peak needs is kept for the
@@ -61,6 +63,21 @@ direct OPFS; `benchmark/low-memory-mode.mjs`).
 Settings → Advanced → **Memory** shows *Engine memory: X GB across N
 dictionaries*: the size of the engine's linear memory and the number of loaded
 packages.
+
+While linked to another Hachidori, these requests go to the host. The labels
+become **Host engine memory**, **Host total** and **Host hash indexes**;
+dictionary rows say **On host**. These figures do not measure the reading
+browser and should not be compared with its Chrome Task Manager row.
+
+![Memory readout labelled with its linked host; Firefox cannot measure the host total](assets/linked-host-memory.png)
+
+A linked browser keeps the offscreen page for local audio and clipboard work,
+but does not start its dictionary engine. Linking an already running engine
+waits for startup recovery, admitted requests and held backup/download handles
+to finish, then terminates its worker and returns its heap to the browser.
+Local dictionary files and saved settings stay intact; Unlink starts the engine
+again from that state. Hosts without Worker reload the idle offscreen document
+to release its in-document heap. Ordinary browser and page overhead remains.
 
 Below it, *Extension total: Z GB (W MB outside the engine heap)* is what the
 browser measures for the offscreen document that runs the engine and every

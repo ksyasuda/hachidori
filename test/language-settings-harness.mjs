@@ -83,8 +83,9 @@ export function openSettings(t, { hash = "#dictionaries", stored = {}, languages
       case "hd_language_selection_write": {
         const current = reader().normaliseLanguageSelection(records.languageSelection);
         if (message.baseRevision !== current.revision) return { ok: false, conflict: true, error: "conflict", selection: current };
+        const rules = message.rules ?? current.rules ?? [];
         const selection = { revision: current.revision + 1, activeProfileId: message.activeProfileId ?? current.activeProfileId,
-          autoSwitch: message.autoSwitch ?? current.autoSwitch };
+          autoSwitch: message.autoSwitch ?? current.autoSwitch, ...(rules.length === 0 ? {} : { rules }) };
         write({ languageSelection: selection });
         return { ok: true, selection };
       }
@@ -155,6 +156,7 @@ export function openSettings(t, { hash = "#dictionaries", stored = {}, languages
   }
   window.chrome = {
     runtime: {
+      getManifest: () => JSON.parse(extension("manifest.json")),
       async sendMessage(message) {
         messages.push(structuredClone(message));
         const answered = await onMessage?.(message, { records, write });
@@ -183,7 +185,8 @@ export function openSettings(t, { hash = "#dictionaries", stored = {}, languages
     ["recommended-install-client.js", ["createRecommendedInstallClient"]],
     ["debug-log.js", ["DEBUG_LOG", "captureDebugLog", "captureDocumentActions", "formatDebugErrorReport",
       "openDebugLogStore", "recordUserError", "setDebugLogLanguages"]],
-    ["settings-dom.js", ["applyPageTheme", "setStatusOutput", "showErrorCopy", "reorderSettingsRows"]],
+    ["settings-dom.js", ["applyPageTheme", "setStatusOutput", "showErrorCopy", "reorderSettingsRows",
+      "createChangeRunner"]],
     ["settings-search.js", ["createSettingsSearch"]],
     ["experimental-settings.js", ["createExperimentalSettings"]],
     ["theme-store.js", ["createThemeStore", "applyDesignSettings"]],
@@ -195,10 +198,10 @@ export function openSettings(t, { hash = "#dictionaries", stored = {}, languages
     ["error-text.js", ["describeErrorOrJson"]],
     ["custom-dictionary.js", ["CUSTOM_DICTIONARY_ID", "CUSTOM_DICTIONARY_TITLE", "CUSTOM_DICTIONARY_SOURCE_KEY",
       "normaliseCustomDictionaryDocument", "parseCustomDictionary", "customDictionaryDocumentFor",
-      "personalDictionaryIdentity", "personalDictionaryLanguage"]],
+      "personalDictionaryIdentity", "personalDictionaryLanguage", "languageEntryCount", "personalDictionaryRules"]],
     ["profile-state.js", ["heldLanguages", "isPersonalPackage", "profileLanguages", "optionsWithProfiles",
       "dictionaryStateWithProfiles", "mergeDictionaryView", "newProfileSettings", "packSettingDefaults"]],
-    ["recommended-dictionaries.js", ["RECOMMENDED_DICTIONARIES"]],
+    ["recommended-dictionaries.js", ["RECOMMENDED_DICTIONARIES", "packDictionaryItem", "packDictionaryLinks"]],
     ["managed-dictionary-source.js", ["effectiveDictionarySchedule", "managedDictionarySource",
       "nextDictionaryUpdateCheck", "normaliseUpdateSettings", "recommendedDictionaryInstalled"]],
     ["keybind-settings.js", ["createKeybindSettingsController", "KEYBIND_OPTION_LABELS", "formatKeybind"]],
@@ -208,6 +211,8 @@ export function openSettings(t, { hash = "#dictionaries", stored = {}, languages
       "compareDictionaryRevisions", "mdxImportNotes"]],
     ["dictionary-import-errors.js", ["dictionaryImportError"]],
     ["dictionary-import-attempts.js", ["IMPORT_ATTEMPTS", "importWithRetries"]],
+    ["profile-rules-settings.js", ["createProfileRules"]],
+    ["word-highlight-note-types.js", ["createWordHighlightNoteTypes"]],
   ]) {
     window.eval(`{ ${withoutModules(extension(file))}\nObject.assign(globalThis, {${exports.join(",")}}); }`);
   }

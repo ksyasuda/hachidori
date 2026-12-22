@@ -29,12 +29,20 @@
   // under `options.experimental`; `section` names the Settings card the flag
   // reveals.
   const EXPERIMENTAL_FEATURES = [
-    { id: "googleDocs", label: "Google Docs",
-      description: "Look up words in Google Docs. Asks Google Docs to expose its text to Hachidori, which Google may change or remove without notice; the sentence is the hovered run of text." },
     { id: "netflixMining", label: "Netflix mining",
-      description: "Add the Netflix subtitle line's audio to Anki notes with {sentence-audio} and a looping GIF of it with {gif}, and use the whole line as the sentence. Hovering a subtitle pauses the video until the pointer leaves the subtitle and the popup. Reads Netflix's subtitle files (adapted from Subadub), which Netflix may change without notice. The video's sound plays through Hachidori, which keeps the last 30 seconds in memory to cut the line from; a line you have not heard all of plays on or replays once. Reload Netflix after turning this on. Protected video can make the audio silent or the GIF black." },
-    { id: "netflixPreviewScreenshots", label: "Netflix preview screenshots",
-      description: "Use Netflix's timeline preview image for {screenshot} when the video comes out black. Preview images have lower resolution and show a nearby moment, not necessarily the exact frame. Does not record or replay the video. Other pages keep normal screenshots. Netflix may change or remove these previews." },
+      description: "Add the Netflix subtitle line's audio to Anki notes with {sentence-audio} and a looping GIF of it with {gif}, and use the whole line as the sentence. Hovering a subtitle pauses the video until the pointer leaves the subtitle and the popup. Reads Netflix's subtitle files (adapted from Subadub), which Netflix may change without notice. The video's sound plays through Hachidori, which keeps the last 30 seconds in memory to cut the line from; a line you have not heard all of plays on or replays once. {screenshot} of a subtitle line is the video alone; where the video comes out black, it is Netflix's timeline preview image instead, which has lower resolution and can show a nearby moment rather than the exact frame. Reload Netflix after turning this on. Protected video can make the audio silent or the GIF black." },
+    { id: "crunchyrollMining", label: "Crunchyroll mining",
+      description: "Add the Crunchyroll subtitle line's audio to Anki notes with {sentence-audio} and a looping GIF of it with {gif}, and use the whole line as the sentence. Hovering a subtitle pauses the video until the pointer leaves the subtitle and the popup. Crunchyroll has no Japanese subtitles for Hachidori to read, so install Jimaku Player from the Script Store in Advanced → User scripts: it loads Japanese subtitles from jimaku.cc over the video and gives Hachidori their timing. The video's sound plays through Hachidori, which keeps the last 30 seconds in memory to cut the line from; a line you have not heard all of plays on or replays once. Reload Crunchyroll after turning this on. Protected video can make the audio silent or the GIF black." },
+    { id: "avifScreenshots", label: "AVIF screenshots",
+      description: "Save uncropped local Anki screenshots as smaller AVIF images when the browser supports encoding them. Encoding can take longer." },
+    // docs/languages.md 16.3. Off, lookups use the Japanese profile and nothing
+    // switches language; the profiles and this browser's choice are kept.
+    { id: "multipleLanguages", label: "Multiple languages", section: "languages",
+      description: "Read other languages besides Japanese, such as English, Korean, Spanish or Arabic, each with its own dictionaries, settings, Anki Templates and pronunciation sources. Adds Languages under Advanced, where you add a language and choose the one lookups use; with two or more, the toolbar switches between them. Turning this off returns lookups to Japanese and keeps the languages you added, with their settings and dictionaries, for the next time you turn it on." },
+    // docs/profiles.md (#796). Off, lookups use the default Japanese profile
+    // and no profile condition applies; the profiles are kept.
+    { id: "profiles", label: "Profiles", section: "profiles",
+      description: "Keep several named sets of settings and dictionaries, such as one for video and one for books, and switch between them automatically by website, a held key or the popup level, as Yomitan's profiles do. Adds Profiles to Settings. Turning this off returns lookups to your default profile and keeps your profiles and their conditions for the next time you turn it on." },
   ];
   const DEFAULT_EXPERIMENTAL = Object.fromEntries(EXPERIMENTAL_FEATURES.map(feature => [feature.id, false]));
   // yomitan-gsm hotkey actions that map onto existing Hachidori behaviour, in
@@ -79,6 +87,15 @@
     { id: "searchRowDown", label: "Row below, or the later line", scopes: ["search"] },
   ].map(action => ({ scopes: ["popup"], ...action }));
   const KEYBIND_ARGUMENT_DEFAULTS = { count: "1", audioSource: "", option: "" };
+  // The actions a custom button may run (More custom buttons): the popup's
+  // keybind actions, which act on the entry whose row holds the button.
+  const BUTTON_ACTIONS = KEYBIND_ACTIONS.filter(action => action.id !== "" && action.scopes.includes("popup"));
+  // The icons a custom button may show instead of its name (icons.css).
+  const BUTTON_ICONS = ["book-search", "search", "open", "add", "document-add", "speaker-2", "checkmark",
+    "prohibited", "star", "edit", "arrow-sync", "key", "settings"];
+  // A custom button's kinds. `link` and `anki` are the original two; the rest
+  // and a button's `icon` and `markers` are More custom buttons.
+  const CUSTOM_BUTTON_TYPES = ["link", "anki", "action", "script"];
   // Yomitan's popup scope, adapted: Hachidori's hover popup never takes focus,
   // so it means "while a popup is open or opening". Search is the search page,
   // as Yomitan's; web is anywhere on the page.
@@ -92,8 +109,10 @@
   // A vertical wheel step is a keybind key: the reader matches it over a popup
   // and the Keys field records it.
   function keybindWheelKey(event) {
-    if (event.deltaY > 0) return "WheelDown";
-    if (event.deltaY < 0) return "WheelUp";
+    // Chromium redirects Shift+wheel to deltaX before dispatching it.
+    const delta = event.deltaY || (event.shiftKey ? event.deltaX : 0);
+    if (delta > 0) return "WheelDown";
+    if (delta < 0) return "WheelUp";
     return null;
   }
   // Yomitan's default hotkeys without the actions Hachidori has no feature for,
@@ -133,6 +152,8 @@
     maxResults: 32,
     hoverEnabled: true,
     onlyScanJapaneseText: true,
+    // Reading → Scanning: has Google Docs expose its text (google-docs.js).
+    googleDocs: true,
     // Reading → Personal dictionary: highlight lookups, the pencil and personal
     // entries in results. Off never touches the managed package or its source.
     personalDictionaryEnabled: true,
@@ -160,13 +181,22 @@
     popupThemeVariant: "auto",
     popupToolbarPosition: "auto",
     customPopupCss: "",
-    customPopupJavascript: "",
+    // Advanced → User scripts: packages of JavaScript and CSS, in the order
+    // they run (docs/user-scripts.md). Design → Custom JavaScript became the
+    // first of them.
+    userScripts: [],
     customLinks: [],
     customButtons: [],
     audioSources: [{ id: "default-tts", type: "text-to-speech-reading", enabled: true, url: "", voice: "" }],
     audioAutoplay: false,
     anki: DEFAULT_ANKI,
     smallerAnkiCards: false,
+    // Anki → Video mining: YouTube caption lines' audio, GIF and video frame.
+    youtubeMining: true,
+    videoAudioFormat: "mp3",
+    videoAudioBitrate: 64,
+    videoImageFormat: "gif",
+    videoImageQuality: 70,
     experimental: DEFAULT_EXPERIMENTAL,
     popupWidthPx: 560,
     popupHeightPx: 420,
@@ -176,7 +206,8 @@
     showPopupAudioButton: true,
     popupColumns: 1,
     // Yomitan's general.glossaryLayoutMode: "compact" puts a definition's
-    // glosses on one line, separated by " | ". Popup CSS only.
+    // glosses on one line, separated by " | ", in the popup (CSS only);
+    // "compact-popup-anki" does that in Anki glossary fields as well.
     glossaryLayoutMode: "default",
     showLookupCounts: true,
     // Only the lookup-count condition; stored as `definitionBlurEnabled` before #401.
@@ -199,6 +230,9 @@
     // Words set to Ignore from the popup, which are otherwise left unmarked.
     wordHighlightIgnored: false,
     wordHighlightStyle: "underline",
+    // Note types beside the first Template's whose notes, in any deck, give a
+    // word its status (#700): [{ noteType, field }], the field holding the word.
+    wordHighlightNoteTypes: [],
     showCompactDefinitionSummary: false,
     compactDefinitionSummaryCount: 3,
     compactDefinitionSummaryDictionary: "",
@@ -224,6 +258,8 @@
     showPitchAccentText: true,
     showPitchAccentPosition: true,
     showPitchAccentGraph: false,
+    // The pitch list writes an い after an え-row mora as ー (せんせー), #810.
+    pitchAccentLongEi: false,
     // jp-mining-note's pitch accent group colours, off by default as there.
     // The key is US-spelled like colorScheme; Settings says "colours".
     showPitchAccentColors: false,
@@ -246,6 +282,9 @@
     // scanning.enablePopupSearch is; and the size of the popup window its
     // shortcut opens, Yomitan's popupWindow width and height.
     searchClickLookup: false,
+    // Reading → Search page (#769): in Japanese, romaji typed into the search
+    // box becomes kana as it is typed, on as Yomitan's enableWanakana is.
+    searchRomajiConversion: true,
     searchWindowWidthPx: 600,
     searchWindowHeightPx: 640,
     // Advanced → Search history (docs/search-history.md), off until switched
@@ -257,12 +296,16 @@
   };
   // Word highlighting's switches stay with its Reading Settings section;
   // a page shows or hides its marks with Toggle word highlights instead. The
-  // toolbar's Search button and the search history are not reader behaviours.
+  // toolbar's Search button and the search history are not reader behaviours,
+  // and Google Docs and YouTube mining register scripts on their sites.
   const UNTOGGLED_OPTIONS = new Set(["lowMemoryMode", "useLessRamByDefault", "smallerAnkiCards", "wordHighlightEnabled", "wordHighlightUnknown",
-    "wordHighlightLearning", "wordHighlightKnown", "wordHighlightIgnored", "showToolbarSearchButton", "searchHistoryEnabled"]);
+    "wordHighlightLearning", "wordHighlightKnown", "wordHighlightIgnored", "showToolbarSearchButton", "searchHistoryEnabled", "googleDocs",
+    "youtubeMining"]);
   const KEYBIND_TOGGLE_OPTIONS = Object.keys(DEFAULT_OPTIONS)
     .filter(key => typeof DEFAULT_OPTIONS[key] === "boolean" && !UNTOGGLED_OPTIONS.has(key));
   const NUMBER_RANGES = {
+    videoAudioBitrate: [32, 128],
+    videoImageQuality: [1, 100],
     scanLength: [1, 64],
     maxResults: [1, 256],
     scanDelayMs: [0, 5000],
@@ -296,8 +339,8 @@
   const DEFINITION_BLUR_REVEALS = ["timed", "hover", "click"];
   const DEFINITION_BLUR_FREQUENCY_ORDERS = ["auto", "ascending", "descending"];
   const IMAGE_HOVER_PREVIEWS = ["off", "large", "all"];
-  // Yomitan's stored values, so its "compact-popup-anki" can follow without a migration.
-  const GLOSSARY_LAYOUT_MODES = ["default", "compact"];
+  // Yomitan's stored values.
+  const GLOSSARY_LAYOUT_MODES = ["default", "compact", "compact-popup-anki"];
   const PITCH_ACCENT_FURIGANA_STYLES = ["contour", "overline"];
   // How a word highlight marks its word: a line under it, its text, or its background.
   const WORD_HIGHLIGHT_STYLES = ["underline", "color", "background"];
@@ -321,13 +364,13 @@
   for (const id of POPUP_RENDERER_IDS) POPUP_THEME_IDS.add(id);
   const popupRenderer = theme => POPUP_RENDERER_IDS.includes(theme) ? theme : "default";
   const DESIGN_OPTION_KEYS = [
-    "popupTheme", "popupThemeVariant", "popupToolbarPosition", "customPopupCss", "customPopupJavascript", "customLinks", "customButtons", "popupWidthPx", "popupHeightPx", "popupScalePercent", "popupOpacityPercent", "sourceHighlightEnabled", "popupColumns",
+    "popupTheme", "popupThemeVariant", "popupToolbarPosition", "customPopupCss", "customLinks", "customButtons", "popupWidthPx", "popupHeightPx", "popupScalePercent", "popupOpacityPercent", "sourceHighlightEnabled", "popupColumns",
     "glossaryLayoutMode", "showCompactDefinitionSummary", "compactDefinitionSummaryCount", "compactDefinitionSummaryDictionary",
     "kanjiClickDictionary", "popupImageSource", "imageHoverPreview", "averageFrequency", "showFrequencyTagsWithAverage",
     "showFrequencyDictionaryNames",
     "compactFrequencyNumbers", "showPitchAccentFurigana", "pitchAccentFuriganaDictionary", "pitchAccentFuriganaStyle",
     "showPitchAccentBadge", "showPitchAccentDictionaryNames", "showPitchAccentText", "showPitchAccentPosition", "showPitchAccentGraph",
-    "showPitchAccentColors", "hidePopupGrammarTags",
+    "pitchAccentLongEi", "showPitchAccentColors", "hidePopupGrammarTags",
   ];
   const LEGACY_MODIFIERS = new Map([["none", "Shift"], ["shift", "Shift"], ["ctrl", "Control"], ["alt", "Alt"]]);
   const LOOKUP_MODES = ["hover", "activation", "activationSticky"];
@@ -340,6 +383,7 @@
   // `mouse2` is the middle button; the stored names are descriptive instead.
   // `name` is the Settings choice and `label` reads in a sentence.
   const ACTIVATION_BUTTONS = new Map([
+    ["MouseRight", { button: 2, flag: 2, name: "Right mouse button", label: "the right mouse button" }],
     ["MouseMiddle", { button: 1, flag: 4, name: "Middle mouse button", label: "the middle mouse button" }],
     ["MouseBack", { button: 3, flag: 8, name: "Back mouse button (mouse 4)", label: "the Back mouse button" }],
     ["MouseForward", { button: 4, flag: 16, name: "Forward mouse button (mouse 5)", label: "the Forward mouse button" }],
@@ -390,6 +434,20 @@
     });
   }
 
+  // Each note type once with each field, both named.
+  function normaliseWordHighlightNoteTypes(value) {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set();
+    return value.flatMap((entry) => {
+      const { noteType, field } = entry ?? {};
+      if (typeof noteType !== "string" || !noteType || typeof field !== "string" || !field) return [];
+      const key = JSON.stringify([noteType, field]);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [{ noteType, field }];
+    });
+  }
+
   function keybindArgument(action, value) {
     const kind = KEYBIND_ACTIONS.find(entry => entry.id === action)?.argument;
     if (!kind) return "";
@@ -434,6 +492,39 @@
     }));
   }
 
+  // A marker's name as a substitution names it: what is between its braces.
+  const validMarkerName = value => typeof value === "string" && value.trim() !== ""
+    && value.length <= STABLE_ID_MAX_LENGTH && !/[{}\u0000-\u001f\u007f]/u.test(value);
+
+  // An Anki button's marker substitutions: { [Template marker]: marker it renders
+  // as }, so { expression: "reading" } mines the reading where the Template says
+  // {expression}. Null when there are none.
+  function normaliseButtonMarkers(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const entries = Object.entries(value).filter(([from, to]) => validMarkerName(from) && validMarkerName(to)
+      && from.trim().toLowerCase() !== to.trim().toLowerCase())
+      .map(([from, to]) => [from.trim().toLowerCase(), to.trim().toLowerCase()]);
+    return entries.length ? Object.fromEntries(entries) : null;
+  }
+
+  function normaliseCustomButton(button) {
+    const base = { id: button.id, type: button.type, label: button.label };
+    let normalized = null;
+    if (button.type === "link" && typeof button.url === "string" && button.url.trim()) {
+      normalized = { ...base, url: button.url };
+    } else if (button.type === "anki" && validIdentifier(button.templateId)) {
+      normalized = { ...base, templateId: button.templateId };
+      const markers = normaliseButtonMarkers(button.markers);
+      if (markers !== null) normalized.markers = markers;
+    } else if (button.type === "action" && BUTTON_ACTIONS.some(action => action.id === button.action)) {
+      normalized = { ...base, action: button.action, argument: keybindArgument(button.action, button.argument) };
+    } else if (button.type === "script") {
+      normalized = base;
+    }
+    if (normalized !== null && BUTTON_ICONS.includes(button.icon)) normalized.icon = button.icon;
+    return normalized;
+  }
+
   function normaliseCustomButtons(value) {
     if (!Array.isArray(value)) return [];
     const ids = new Set();
@@ -441,17 +532,58 @@
       if (!button || !validIdentifier(button.id) || ids.has(button.id)
           || typeof button.label !== "string" || !button.label.trim()
           || /[\u0000-\u001f\u007f]/u.test(button.label)) return [];
-      let normalized;
-      if (button.type === "link" && typeof button.url === "string" && button.url.trim()) {
-        normalized = { id: button.id, type: "link", label: button.label, url: button.url };
-      } else if (button.type === "anki" && validIdentifier(button.templateId)) {
-        normalized = { id: button.id, type: "anki", label: button.label, templateId: button.templateId };
-      } else {
-        return [];
-      }
+      const normalized = normaliseCustomButton(button);
+      if (normalized === null) return [];
       ids.add(button.id);
       return [normalized];
     });
+  }
+
+  // A More custom buttons button: an action or script
+  // button, or an Anki button with marker substitutions, which its Template
+  // alone would mine differently.
+  const popupActionsButton = button => !["link", "anki"].includes(button.type) || Object.hasOwn(button, "markers");
+
+  // Whether a button has anything the original link and Anki buttons do not:
+  // such a button, or an icon. A linked browser that cannot keep these may
+  // not write them (sharing.md).
+  const extendedCustomButton = button => popupActionsButton(button) || Object.hasOwn(button, "icon");
+
+  // An installed Script Store package's slug and version, which Update compares
+  // with the catalogue's; null for the user's own.
+  function normaliseScriptStoreSource(value) {
+    if (!value || typeof value !== "object" || typeof value.slug !== "string" || !value.slug
+        || typeof value.version !== "string" || !value.version) return null;
+    return { slug: value.slug, version: value.version };
+  }
+
+  // A package is switched on or off as a whole; either of its parts may be empty.
+  function normaliseUserScripts(value) {
+    if (!Array.isArray(value)) return [];
+    const ids = new Set();
+    return value.flatMap(script => {
+      if (!script || !validIdentifier(script.id) || ids.has(script.id)
+          || typeof script.name !== "string" || !script.name.trim() || /[\u0000-\u001f\u007f]/u.test(script.name)
+          || typeof script.enabled !== "boolean" || typeof script.javascript !== "string"
+          || typeof script.css !== "string") return [];
+      ids.add(script.id);
+      const normalized = { id: script.id, name: script.name, enabled: script.enabled, javascript: script.javascript, css: script.css };
+      const store = normaliseScriptStoreSource(script.store);
+      return [store === null ? normalized : { ...normalized, store }];
+    });
+  }
+
+  // The switched-on packages with JavaScript: what the worker registers as
+  // user scripts, and what the reader opens its popup root for.
+  function javaScriptUserScripts(scripts) {
+    return scripts.filter(script => script.enabled && script.javascript.trim() !== "");
+  }
+
+  // The popup's own stylesheets, after Hachidori's and the dictionaries': each
+  // switched-on package's CSS in list order, then Design → Custom CSS, which
+  // stays the last word.
+  function userPopupStyles(options) {
+    return [...options.userScripts.filter(script => script.enabled).map(script => script.css), options.customPopupCss];
   }
 
   function customLinksFromButtons(buttons) {
@@ -522,6 +654,9 @@
     return {
       id: validIdentifier(source.id) ? source.id : fallbackId,
       name: validName ? source.name : fallbackName,
+      // The kanji view's built-in Anki button mines with the first Template
+      // marked `kanji` (#790); without one it uses the first Template.
+      ...(source.kanji === true ? { kanji: true } : {}),
       ...normaliseAnkiTemplateConfig(source),
     };
   }
@@ -547,7 +682,7 @@
       const projected = normaliseAnkiTemplateConfig(source);
       const carriesProjection = ANKI_TEMPLATE_CONFIG_KEYS.every(key => Object.hasOwn(source, key));
       if (carriesProjection && !sameAnkiTemplateConfig(projected, templates[0])) {
-        templates[0] = { id: templates[0].id, name: templates[0].name, ...projected };
+        templates[0] = { ...templates[0], ...projected };
       }
     } else {
       templates = [{ id: "default", name: "Default", ...normaliseAnkiTemplateConfig(source) }];
@@ -574,9 +709,9 @@
 
   function validAnkiTemplate(value, normalized) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const keys = new Set(["id", "name", ...ANKI_TEMPLATE_CONFIG_KEYS]);
+    const keys = new Set(["id", "name", "kanji", ...ANKI_TEMPLATE_CONFIG_KEYS]);
     if (Object.keys(value).some(key => !keys.has(key))
-        || value.id !== normalized.id || value.name !== normalized.name) return false;
+        || value.id !== normalized.id || value.name !== normalized.name || value.kanji !== normalized.kanji) return false;
     return ANKI_TEMPLATE_CONFIG_KEYS.every(key => {
       if (key === "fieldTemplates") return validAnkiTemplates(value.fieldTemplates)
         && JSON.stringify(value.fieldTemplates) === JSON.stringify(normalized.fieldTemplates);
@@ -617,7 +752,7 @@
 
   function normaliseActivationKey(value, fallback = DEFAULT_OPTIONS.activationKey) {
     if (value === " ") return "Space";
-    return typeof value === "string" ? ACTIVATION_NAMES.get(value.toLowerCase()) ?? fallback : fallback;
+    return typeof value === "string" && value ? ACTIVATION_NAMES.get(value.toLowerCase()) ?? value : fallback;
   }
 
   // The activation input as it reads in "Hold … to scan": a key by its name.
@@ -713,6 +848,8 @@
 
   // Enumerated options fall back to their default outside the listed values.
   const ENUMERATED_OPTIONS = {
+    videoAudioFormat: new Set(["mp3", "opus"]),
+    videoImageFormat: new Set(["gif", "webp", "avif"]),
     dictionaryEntryStorage: new Set(["auto", "paged", "resident"]),
     dictionaryIndexStorage: new Set(["auto", "paged", "resident"]),
     lookupMode: new Set(LOOKUP_MODES),
@@ -743,8 +880,10 @@
       case "kanjiClickDictionary": return normaliseKanjiSelection(value);
       case "popupImageSource": return normalisePopupImageSource(value);
       case "audioSources": return normaliseAudioSources(value);
+      case "wordHighlightNoteTypes": return normaliseWordHighlightNoteTypes(value);
       case "customLinks": return normaliseCustomLinks(value);
       case "customButtons": return normaliseCustomButtons(value);
+      case "userScripts": return normaliseUserScripts(value);
       case "keybinds": return normaliseKeybinds(value);
       case "anki": return normaliseAnki(value);
       case "experimental": return normaliseExperimental(value);
@@ -860,10 +999,10 @@
     return (group?.dictionaryIds || []).filter(id => titles.has(id)).map(id => titles.get(id));
   }
 
-  // Keys an older stored record or backup may still carry. `modifier` and
-  // `definitionBlurEnabled` migrate; `hoverDelayMs` was never adjustable and is
-  // dropped rather than read as `scanDelayMs`.
-  const RETIRED_OPTION_KEYS = ["modifier", "definitionBlurEnabled", "hoverDelayMs"];
+  // Keys an older stored record or backup may still carry. `modifier`,
+  // `definitionBlurEnabled` and `customPopupJavascript` migrate; `hoverDelayMs`
+  // was never adjustable and is dropped rather than read as `scanDelayMs`.
+  const RETIRED_OPTION_KEYS = ["modifier", "definitionBlurEnabled", "hoverDelayMs", "customPopupJavascript"];
 
   // `definitionBlurEnabled` was renamed; the new key wins when both are present.
   function legacyBlurCountOption(source, strict) {
@@ -874,9 +1013,20 @@
     return {};
   }
 
+  // Design → Custom JavaScript became Advanced → User scripts' first package.
+  // Only stored records and backups migrate, so a write from a linked browser
+  // that still has Custom JavaScript cannot replace the packages.
+  function legacyUserScriptsOption(source, strict) {
+    const code = source.customPopupJavascript;
+    if (strict || Object.hasOwn(source, "userScripts") || typeof code !== "string" || code.trim() === "") return {};
+    return { userScripts: [{ id: "custom-javascript", name: "Custom JavaScript", enabled: true, javascript: code, css: "" }] };
+  }
+
   function projectOptionKeys(value, strict) {
     const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    const result = { ...legacyActivationOptions(source, strict), ...legacyBlurCountOption(source, strict) };
+    const result = {
+      ...legacyActivationOptions(source, strict), ...legacyBlurCountOption(source, strict), ...legacyUserScriptsOption(source, strict),
+    };
     // Keep the existing mining choice when the experiment becomes an Anki
     // option. An explicit new option takes precedence over the old flag.
     if (!Object.hasOwn(source, "smallerAnkiCards") && typeof source.experimental?.smallerAnkiCards === "boolean") {
@@ -908,8 +1058,15 @@
     if (key === "keybinds") return Array.isArray(raw) && raw.length === normalized.length
       && normalized.every((bind, index) => raw[index] && typeof raw[index] === "object" && JSON.stringify(bind)
         === JSON.stringify(Object.fromEntries(Object.keys(bind).map(field => [field, raw[index][field]]))));
-    if (key === "audioSources" || key === "customLinks" || key === "customButtons") return Array.isArray(raw) && raw.length === normalized.length
-      && normalized.every((source, index) => Object.entries(source).every(([field, value]) => raw[index][field] === value));
+    // A package is valid as written: no field dropped, a Script Store source included.
+    if (key === "userScripts") return Array.isArray(raw) && raw.length === normalized.length
+      && normalized.every((script, index) => raw[index] && typeof raw[index] === "object"
+        && Object.keys(raw[index]).length === Object.keys(script).length
+        && JSON.stringify(script) === JSON.stringify(Object.fromEntries(Object.keys(script).map(field => [field, raw[index][field]]))));
+    if (key === "audioSources" || key === "customLinks" || key === "customButtons" || key === "wordHighlightNoteTypes") return Array.isArray(raw) && raw.length === normalized.length
+      && normalized.every((source, index) => Object.entries(source).every(([field, value]) =>
+        // An Anki button's marker substitutions are the one field that is an object.
+        (field === "markers" ? JSON.stringify(raw[index][field]) === JSON.stringify(value) : raw[index][field] === value)));
     return typeof raw === typeof DEFAULT_OPTIONS[key] && raw === normalized;
   }
 
@@ -985,23 +1142,30 @@
     noJapaneseProfile: "This Hachidori has no Japanese profile. Add Japanese in its Settings, or update the linked browser.",
     profileRemoved: "This language was removed in another Hachidori page.",
   });
-  // Appendix A of the design: the keys that describe the reader's hands,
-  // screen and machine rather than a language. Every other option key except
+  // Appendix A of the design: the keys that describe the reader's machine
+  // rather than a language or a way of reading. Every other option key except
   // `anki` belongs to the profile.
   const GLOBAL_OPTION_KEYS = Object.freeze([
-    "hoverEnabled", "lookupMode", "activationKey", "definitionLookupMode", "scanDelayMs", "definitionScanDelayMs",
-    "popupHideDelayMs", "hidePopupOnCursorExit", "hidePopupOnCursorExitDelayMs", "popupNestingMaxDepth",
-    "popupToolbarPosition", "customPopupCss", "customPopupJavascript", "smallerAnkiCards", "experimental",
-    "popupWidthPx", "popupHeightPx", "popupScalePercent", "sourceHighlightEnabled", "automaticBackupDays",
+    "hoverEnabled", "googleDocs", "customPopupCss", "userScripts", "smallerAnkiCards", "youtubeMining", "experimental",
+    "videoAudioFormat", "videoAudioBitrate", "videoImageFormat", "videoImageQuality", "automaticBackupDays",
     "useLessRamByDefault", "lowMemoryMode", "dictionaryEntryStorage", "dictionaryIndexStorage",
-    "showToolbarSearchButton", "searchClickLookup", "searchWindowWidthPx", "searchWindowHeightPx", "keybinds",
-    "searchHistoryEnabled", "searchHistoryLimit",
+    "showToolbarSearchButton", "searchClickLookup", "searchRomajiConversion", "searchWindowWidthPx",
+    "searchWindowHeightPx", "keybinds", "searchHistoryEnabled", "searchHistoryLimit",
+  ]);
+  // How a profile is read (docs/profiles.md 7): activation and the popup's
+  // behaviour and size. They were global until profiles could differ in them,
+  // so a record from then holds them at its top level (profilesWithReaderKeys).
+  const PROFILE_READER_KEYS = Object.freeze([
+    "lookupMode", "activationKey", "definitionLookupMode", "scanDelayMs", "definitionScanDelayMs",
+    "popupHideDelayMs", "hidePopupOnCursorExit", "hidePopupOnCursorExitDelayMs", "popupNestingMaxDepth",
+    "popupToolbarPosition", "popupWidthPx", "popupHeightPx", "popupScalePercent", "sourceHighlightEnabled",
   ]);
   const GLOBAL_KEYS = new Set(GLOBAL_OPTION_KEYS);
   const PROFILE_OPTION_KEYS = Object.freeze(OPTION_KEYS.filter(key => !GLOBAL_KEYS.has(key) && key !== "anki"));
   const PROFILE_KEYS = new Set(PROFILE_OPTION_KEYS);
   // Retired keys migrate into the scope of the key they became.
-  const GLOBAL_RETIRED_KEYS = ["modifier", "hoverDelayMs"];
+  const GLOBAL_RETIRED_KEYS = ["hoverDelayMs", "customPopupJavascript"];
+  const PROFILE_RETIRED_KEYS = ["modifier", "definitionBlurEnabled"];
   const LANGUAGE_CODE = /^[a-z]{2,3}$/u;
   // `Hani` in a requirement matches every script code that includes Han.
   const HAN_SCRIPTS = new Set(["Hani", "Hans", "Hant", "Hanb", "Jpan", "Kore"]);
@@ -1017,6 +1181,7 @@
     showPitchAccentText: { requires: "pitchAccent", neutral: false },
     showPitchAccentPosition: { requires: "pitchAccent", neutral: false },
     showPitchAccentGraph: { requires: "pitchAccent", neutral: false },
+    pitchAccentLongEi: { requires: "pitchAccent", neutral: false },
     showPitchAccentColors: { requires: "pitchAccent", neutral: false },
     kanjiClickDictionary: { requires: "characterView", neutral: "" },
     wordHighlightEnabled: { requires: "wordHighlighting", neutral: false },
@@ -1025,6 +1190,7 @@
     wordHighlightKnown: { requires: "wordHighlighting", neutral: false },
     wordHighlightIgnored: { requires: "wordHighlighting", neutral: false },
     wordHighlightStyle: { requires: "wordHighlighting", neutral: "underline" },
+    wordHighlightNoteTypes: { requires: "wordHighlighting", neutral: [] },
   });
 
   function plainObject(value) {
@@ -1060,6 +1226,12 @@
     return source === null ? null : { templates: normaliseAnki({ templates: source.templates }).templates };
   }
 
+  // A profile's own name (docs/profiles.md 2): text the reader chose, or
+  // none, when the profile is called by its language.
+  function profileName(value) {
+    return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  }
+
   // A stored profile with anything malformed dropped; null when it has no
   // usable id or language. Its settings are the sparse profile keys it holds.
   function normaliseProfile(value) {
@@ -1067,19 +1239,41 @@
     if (source === null || !validIdentifier(source.id)
         || typeof source.language !== "string" || !LANGUAGE_CODE.test(source.language)) return null;
     const settings = plainObject(source.settings) ?? {};
-    const projected = projectOptionKeys(pick(settings, [...PROFILE_OPTION_KEYS, "definitionBlurEnabled"]), false);
+    const projected = projectOptionKeys(pick(settings, [...PROFILE_OPTION_KEYS, ...PROFILE_RETIRED_KEYS]), false);
     const anki = ankiTemplates(settings.anki);
+    const name = profileName(source.name);
     return {
       id: source.id,
       language: source.language,
+      ...(name === null ? {} : { name }),
       settings: { ...pick(projected, PROFILE_OPTION_KEYS), ...(anki === null ? {} : { anki }) },
       packSettings: { ...plainObject(source.packSettings) },
     };
   }
 
+  // A record's profiles as stored, each starting from the value the
+  // installation had for a reader key it does not hold itself: the one at the
+  // record's top level, where those keys lived while they were global
+  // (docs/profiles.md 7.1). The next options write stores them in the profiles.
+  function profilesWithReaderKeys(storedOptions) {
+    const inherited = pick(storedOptions, [...PROFILE_READER_KEYS, "modifier"]);
+    if (Object.keys(inherited).length === 0) return storedOptions.profiles;
+    return storedOptions.profiles.map(value => (plainObject(value) === null ? value
+      : { ...value, settings: { ...inherited, ...plainObject(value.settings) } }));
+  }
+
+  // A record with profiles as today's writer lays it out, values untouched:
+  // what a backup from before the reader keys moved is compared as.
+  function withReaderKeysInProfiles(storedOptions) {
+    if (!hasProfiles(storedOptions)) return storedOptions;
+    const moved = new Set([...PROFILE_READER_KEYS, "modifier"]);
+    return { ...Object.fromEntries(Object.entries(storedOptions).filter(([key]) => !moved.has(key))),
+      profiles: profilesWithReaderKeys(storedOptions) };
+  }
+
   function storedProfiles(storedOptions) {
     const ids = new Set();
-    return storedOptions.profiles.flatMap(value => {
+    return profilesWithReaderKeys(storedOptions).flatMap(value => {
       const profile = normaliseProfile(value);
       if (profile === null || ids.has(profile.id)) return [];
       ids.add(profile.id);
@@ -1115,7 +1309,9 @@
   function flatProfileRecord(storedOptions, profileId) {
     const source = plainObject(storedOptions);
     const profile = findProfile(storedOptions, profileId);
-    const flat = pick(source, [...GLOBAL_OPTION_KEYS, ...GLOBAL_RETIRED_KEYS]);
+    // A profile the record lacks still reads the reader keys of a record
+    // from when they were global, as each of its profiles does.
+    const flat = pick(source, [...GLOBAL_OPTION_KEYS, ...GLOBAL_RETIRED_KEYS, ...PROFILE_READER_KEYS, "modifier"]);
     if (profile !== null) {
       const { anki: profileAnki, ...settings } = profile.settings;
       Object.assign(flat, settings);
@@ -1220,7 +1416,8 @@
   // `{ id, language, packSettings }`, or null when the record has no such profile.
   function profileDescriptor(storedOptions, profileId) {
     const profile = findProfile(storedOptions, profileId);
-    return profile === null ? null : { id: profile.id, language: profile.language, packSettings: { ...profile.packSettings } };
+    return profile === null ? null : { id: profile.id, language: profile.language,
+      ...(profile.name === undefined ? {} : { name: profile.name }), packSettings: { ...profile.packSettings } };
   }
 
   // The top level of a record with profiles, normalised: sparse global keys
@@ -1272,6 +1469,19 @@
     }
     return { revision, ...top,
       profiles: list.map((profile, position) => position === index ? { ...profile, settings } : profile) };
+  }
+
+  // A profile's new name (docs/profiles.md 5.2): text, or "" to call it by
+  // its language again.
+  function applyProfileNamePatch(storedOptions, value, profileId) {
+    if (typeof value !== "string") throw new TypeError("the profile name write carried no text");
+    if (!hasProfiles(storedOptions)) throw new Error("Add a second profile before naming one.");
+    const list = storedProfiles(storedOptions);
+    if (!list.some(profile => profile.id === profileId)) throw new Error("the options write names a profile that does not exist");
+    const name = profileName(value);
+    return { ...storedOptions, profiles: list.map(profile => profile.id !== profileId ? profile
+      : { id: profile.id, language: profile.language, ...(name === null ? {} : { name }), settings: profile.settings,
+        packSettings: profile.packSettings }) };
   }
 
   // A patch of pack settings by id (section 7.5): ids the language's pack
@@ -1369,27 +1579,156 @@
 
   function normaliseLanguageSelection(value) {
     const source = plainObject(value) ?? {};
+    const rules = normaliseProfileRules(source.rules);
     return {
       revision: storedRevision(source),
       activeProfileId: validIdentifier(source.activeProfileId) ? source.activeProfileId : null,
       autoSwitch: source.autoSwitch === true,
+      // Present only with a rule, so a selection without rules keeps its shape.
+      ...(rules.length === 0 ? {} : { rules }),
     };
   }
 
+  // Rules that choose a lookup's profile (section 8.1): in order, the first
+  // whose conditions all match. A domain condition holds a comma-separated
+  // list, a URL condition text the address contains, a modifier condition a
+  // key held at the lookup, and a popup level condition compares the level
+  // the lookup starts in: 0 on the page, 1 in the first popup.
+  const PROFILE_RULE_MODIFIERS = ["Shift", "Control", "Alt", "Meta"];
+  const PROFILE_RULE_COMPARISONS = ["equal", "atLeast", "atMost"];
+
+  function normaliseRuleCondition(value) {
+    const source = plainObject(value);
+    switch (source?.type) {
+      case "domain":
+      case "url":
+        return typeof source.value === "string" ? { type: source.type, value: source.value } : null;
+      case "modifier":
+        return PROFILE_RULE_MODIFIERS.includes(source.key) ? { type: "modifier", key: source.key } : null;
+      case "popupLevel":
+        return PROFILE_RULE_COMPARISONS.includes(source.comparison) && Number.isInteger(source.level)
+          && source.level >= 0
+          ? { type: "popupLevel", comparison: source.comparison, level: source.level } : null;
+      default:
+        return null;
+    }
+  }
+
+  function normaliseProfileRules(value) {
+    if (!Array.isArray(value)) return [];
+    return value.flatMap(item => {
+      const source = plainObject(item);
+      if (!validIdentifier(source?.profileId) || !Array.isArray(source.conditions)) return [];
+      const conditions = source.conditions.map(normaliseRuleCondition).filter(condition => condition !== null);
+      return conditions.length === 0 ? [] : [{ profileId: source.profileId, conditions }];
+    });
+  }
+
+  function ruleDomains(text) {
+    return text.toLowerCase().split(/[\s,]+/u).map(domain => domain.replace(/^\*?\./u, "")).filter(Boolean);
+  }
+
+  function conditionMatches(condition, { hostname = "", href = "", modifiers = [], popupLevel = 0 }) {
+    switch (condition.type) {
+      case "domain": {
+        const host = hostname.toLowerCase();
+        return ruleDomains(condition.value).some(domain => host === domain || host.endsWith(`.${domain}`));
+      }
+      case "url":
+        return condition.value !== "" && href.includes(condition.value);
+      case "modifier":
+        return modifiers.includes(condition.key);
+      default:
+        if (condition.comparison === "atLeast") return popupLevel >= condition.level;
+        if (condition.comparison === "atMost") return popupLevel <= condition.level;
+        return popupLevel === condition.level;
+    }
+  }
+
+  /**
+   * The profile the first matching rule names among `profileIds`, or null.
+   * `context` is `{hostname, href, modifiers, popupLevel}` of the lookup.
+   */
+  function matchProfileRule(selection, profileIds, context) {
+    for (const rule of normaliseLanguageSelection(selection).rules ?? []) {
+      if (profileIds.includes(rule.profileId)
+          && rule.conditions.every(condition => conditionMatches(condition, context))) return rule.profileId;
+    }
+    return null;
+  }
+
+  // A site as a Website domain rule lists it: the host without a leading
+  // "www.", which the rule matches anyway.
+  function siteDomain(hostname) {
+    return hostname.toLowerCase().replace(/^www\./u, "");
+  }
+
+  /**
+   * The rules after "Use this profile on this site" (docs/profiles.md 10):
+   * the site leaves the other profiles' website rules and joins this
+   * profile's, or gets one. `site` is the page's `{hostname, href}`. When an
+   * earlier rule would still pick another profile there, the site's rule
+   * goes first instead.
+   */
+  function rulesWithSiteProfile(selection, profileIds, profileId, site) {
+    const domain = siteDomain(site.hostname);
+    const websiteRule = rule => rule.conditions.length === 1 && rule.conditions[0].type === "domain";
+    const listing = (rule, domains) => ({ profileId: rule.profileId, conditions: [{ type: "domain", value: domains.join(", ") }] });
+    const others = (normaliseLanguageSelection(selection).rules ?? []).flatMap(rule => {
+      if (!websiteRule(rule) || rule.profileId === profileId) return [rule];
+      const listed = ruleDomains(rule.conditions[0].value);
+      const kept = listed.filter(entry => entry !== domain);
+      if (kept.length === listed.length) return [rule];
+      return kept.length === 0 ? [] : [listing(rule, kept)];
+    });
+    const picks = rules => matchProfileRule({ rules }, profileIds, { ...site, modifiers: [], popupLevel: 0 }) === profileId;
+    if (picks(others)) return others;
+    const own = others.findIndex(rule => rule.profileId === profileId && websiteRule(rule));
+    const joined = own < 0 ? [...others, listing({ profileId }, [domain])]
+      : others.map((rule, index) => index === own ? listing(rule, [...ruleDomains(rule.conditions[0].value), domain]) : rule);
+    return picks(joined) ? joined : [listing({ profileId }, [domain]), ...others];
+  }
+
+  // Advanced → Experimental features → Multiple languages (section 16.3).
+  function languagesEnabled(storedOptions) {
+    return normaliseExperimental(plainObject(storedOptions)?.experimental).multipleLanguages === true;
+  }
+
+  // Advanced → Experimental features → Profiles (docs/profiles.md).
+  function profilesEnabled(storedOptions) {
+    return normaliseExperimental(plainObject(storedOptions)?.experimental).profiles === true;
+  }
+
+  // Whether lookups may use `profile` (docs/profiles.md 4): any profile while
+  // Multiple languages is on, a Japanese one while only Profiles is.
+  function profileUsable(storedOptions, profile) {
+    if (profile === null || profile === undefined) return false;
+    if (languagesEnabled(storedOptions)) return true;
+    return profile.language === JAPANESE_LANGUAGE && profilesEnabled(storedOptions);
+  }
+
+  // The Japanese profile older code knows: the one with the id `ja`, else
+  // the first Japanese profile, else null.
+  function japaneseProfileId(storedOptions) {
+    const list = profiles(storedOptions);
+    return list.find(profile => profile.id === JAPANESE_PROFILE_ID)?.id
+      ?? list.find(profile => profile.language === JAPANESE_LANGUAGE)?.id ?? null;
+  }
+
   // The profile this installation looks words up in: the selection's when it
-  // names an existing profile, otherwise the Japanese profile, or the first
-  // profile when there is none.
+  // names a profile lookups may use, otherwise the Japanese profile, or the
+  // first profile when there is none.
   function activeProfileId(storedOptions, selection) {
     const list = profiles(storedOptions);
-    const chosen = normaliseLanguageSelection(selection).activeProfileId;
-    if (list.some(profile => profile.id === chosen)) return chosen;
-    return list.find(profile => profile.id === JAPANESE_PROFILE_ID)?.id ?? list[0]?.id ?? JAPANESE_PROFILE_ID;
+    const chosen = list.find(profile => profile.id === normaliseLanguageSelection(selection).activeProfileId);
+    if (chosen !== undefined && (chosen.id === JAPANESE_PROFILE_ID || profileUsable(storedOptions, chosen))) return chosen.id;
+    return japaneseProfileId(storedOptions) ?? list[0]?.id ?? JAPANESE_PROFILE_ID;
   }
 
   globalThis.HDReaderOptions = {
     ANKI_FIELDS, ANKI_DUPLICATE_SCOPES, ANKI_DUPLICATE_BEHAVIORS, ANKI_OVERWRITE_MODES,
     ANKI_TEMPLATE_CONFIG_KEYS, DEFAULT_ANKI_TEMPLATE, STABLE_ID_MAX_LENGTH,
-    DEFAULT_OPTIONS, RETIRED_OPTION_KEYS, NUMBER_RANGES, LOOKUP_MODES, DEFINITION_LOOKUP_MODES, ACTIVATION_BUTTONS, ACTIVATION_KEYS, FREQUENCY_ORDERS,
+    DEFAULT_OPTIONS, RETIRED_OPTION_KEYS, NUMBER_RANGES, ENUMERATED_OPTIONS, LOOKUP_MODES, DEFINITION_LOOKUP_MODES, ACTIVATION_BUTTONS, ACTIVATION_KEYS, FREQUENCY_ORDERS,
     POPUP_THEME_GROUPS, POPUP_RENDERER_IDS, POPUP_THEME_VARIANTS, popupRenderer, DESIGN_OPTION_KEYS,
     KEYBIND_ACTIONS, KEYBIND_ARGUMENT_DEFAULTS, KEYBIND_SCOPES, KEYBIND_MODIFIERS, KEYBIND_MODIFIER_CODES, KEYBIND_TOGGLE_OPTIONS,
     keybindModifiers, keybindWheelKey,
@@ -1397,17 +1736,22 @@
     EXPERIMENTAL_FEATURES,
     activationLabel, clampOption, normaliseActivationKey, normaliseKanjiSelection, normaliseOptions,
     normaliseAnkiConnectUrl, normaliseAnki,
-    normaliseCustomButtons, normaliseExperimental, ankiTemplateConfig,
+    normaliseCustomButtons, BUTTON_ACTIONS, BUTTON_ICONS, CUSTOM_BUTTON_TYPES, popupActionsButton, extendedCustomButton,
+    normaliseUserScripts, javaScriptUserScripts, userPopupStyles, normaliseExperimental, ankiTemplateConfig,
     definitionBlurFrequencyDictionary, definitionBlurFrequencyEvidence, definitionBlurQualifies, frequencyModeOrder,
     DEFINITION_BLUR_DIRECTIONS, DEFINITION_BLUR_REVEALS, DEFINITION_BLUR_FREQUENCY_ORDERS, IMAGE_HOVER_PREVIEWS,
     GLOSSARY_LAYOUT_MODES, PITCH_ACCENT_FURIGANA_STYLES, WORD_HIGHLIGHT_STYLES,
     projectStoredOptions, projectContentOptions, validateOptionsPatch, normaliseDictionarySelections,
     resolvePopupImageSources,
     hasCapability, resolveKanjiDictionary,
-    JAPANESE_PROFILE_ID, GLOBAL_OPTION_KEYS, PROFILE_OPTION_KEYS, OPTION_REQUIREMENTS, PROFILE_MESSAGES,
+    JAPANESE_PROFILE_ID, GLOBAL_OPTION_KEYS, PROFILE_OPTION_KEYS, PROFILE_READER_KEYS, OPTION_REQUIREMENTS, PROFILE_MESSAGES,
     hasProfiles, profiles, projectOptions, profileDescriptor, applyOptionsPatch, applyPackSettingsPatch,
+    withReaderKeysInProfiles,
     hasDictionaryProfiles, projectDictionaryState, allPackages, packageWithEnabled,
-    languageDescriptor, languageCapability, optionRequirementMet, packSettingValue,
-    LANGUAGE_SELECTION_KEY, normaliseLanguageSelection, activeProfileId,
+    languageDescriptor, optionRequirementMet, packSettingValue,
+    LANGUAGE_SELECTION_KEY, normaliseLanguageSelection, activeProfileId, languagesEnabled,
+    profilesEnabled, profileUsable, japaneseProfileId, profileName, applyProfileNamePatch,
+    PROFILE_RULE_MODIFIERS, PROFILE_RULE_COMPARISONS, normaliseProfileRules, matchProfileRule,
+    siteDomain, rulesWithSiteProfile,
   };
 }());

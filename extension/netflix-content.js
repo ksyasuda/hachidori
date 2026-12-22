@@ -1,25 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Experimental Netflix mining, the reader's side. netflix.js registers this
-// classic script after netflix-subtitles.js and netflix-audio.js in the content
-// scripts' world on https://www.netflix.com/* (top frame, document_start)
-// while Settings → Advanced → Experimental features → Netflix mining is on. It
-// keeps the subtitle timelines netflix-page.js posts from the page, pins the
-// cue of a hovered `.player-timedtext` line, records that line for Anki from
-// what the viewer heard (netflix-audio.js) or while the page plays or replays
-// it, and pauses the video while a subtitle line or Hachidori's popup is hovered.
+// Netflix and YouTube mining, the reader's side: the video-site layer both
+// sites share. netflix.js registers this classic script after
+// netflix-subtitles.js and netflix-audio.js in the content scripts' world on
+// https://www.netflix.com/* (top frame, document_start) while Settings →
+// Advanced → Experimental features → Netflix mining is on, and youtube.js
+// registers it before youtube-content.js on https://www.youtube.com/* while
+// YouTube mining is on. A site's reader keeps the subtitle timelines the page
+// script (netflix-page.js, on either site) posts, pins the cue of a hovered
+// subtitle line, records that line for Anki from what the viewer heard
+// (netflix-audio.js) or while the page plays or replays it, and pauses the
+// video while a subtitle line or Hachidori's popup is hovered.
 (function () {
   "use strict";
 
-  const PAGE_EVENT = "hachidori-netflix-page";
-  const COMMAND_EVENT = "hachidori-netflix-command";
   // content.js announces its popup on `window`; nested popups open inside it.
   const POPUP_SHOWN_EVENT = "hachidori-popup-shown";
   const POPUP_HIDDEN_EVENT = "hachidori-popup-hidden";
   const WATCH_PATH = /^\/watch\/(\d+)/u;
-  const MOVIE_ID = /^\d+$/u;
-  const STATUSES = new Set(["image", "none", "failed"]);
-  const FORMATS = new Set(["webvtt", "ttml"]);
   // The page gives up on a replay after its two bounded seeks (10 s each) and
   // REPLAY_SLACK_MS in netflix-page.js; the reader waits a little longer for
   // that answer.
@@ -27,16 +25,65 @@
   // How long the line audio has to deliver what was played until now.
   const DRAIN_MS = 500;
   const SHOW_TEXT = 4;
+  // A track's BCP 47 language as a page names it (`ja`, `zh-Hans`).
+  const LANGUAGE_TAG = /^[A-Za-z]{2,3}(?:-[A-Za-z\d]{1,8})*$/u;
 
-  function createNetflix(window, subtitles = window.HDNetflixSubtitles, lineAudioApi = window.HDNetflixAudio) {
+  // What a video site's reader needs to know of its page: the events its page
+  // script talks on, its video IDs, subtitle formats and statuses, where its
+  // video and subtitles are, its recorder page and the worker requests that
+  // record a line (docs/architecture.md, Netflix mining). youtube-content.js
+  // describes YouTube the same way.
+  const NETFLIX = Object.freeze({
+    name: "Netflix",
+    // The mining request's field.
+    field: "netflix",
+    pageEvent: "hachidori-netflix-page",
+    commandEvent: "hachidori-netflix-command",
+    movieId: /^\d+$/u,
+    statuses: new Set(["image", "none", "failed"]),
+    formats: new Set(["webvtt", "ttml"]),
+    // Netflix reaches /watch/<id> by navigating inside one document.
+    watched: location => WATCH_PATH.exec(location.pathname)?.[1] ?? null,
+    // The title and episode the player shows, for a note's miscInfo.
+    title: '[data-uia="video-title"], .video-title',
+    video: document => document.querySelector(".watch-video video") ?? document.querySelector("video"),
+    // The subtitle layer, and a subtitle box in it.
+    subtitle: ".player-timedtext",
+    line: ".player-timedtext-text-container",
+    recorderPage: "netflix-recorder.html",
+    requests: { start: "hd_netflix_capture_start", finish: "hd_netflix_capture_finish",
+      cancel: "hd_netflix_capture_cancel", lineAudio: "hd_netflix_line_audio" },
+    // The viewer can drag the subtitles, and every lookup on the watch page is
+    // of the player's text, so any lookup pauses the video.
+    drag: true,
+    pauseOnLookup: true,
+    // A picture of the line, its screenshot or its GIF, is of the video alone:
+    // what Netflix draws over the video is hidden while it is taken, and it is
+    // cropped to the picture. These are Netflix's own class names for its
+    // subtitles, controls, skip and next-episode buttons and paused-title
+    // overlay; Netflix may change them.
+    overVideo: [".player-timedtext", ".watch-video--bottom-controls-container", ".watch-video--back-container",
+      ".watch-video--flag-container", ".watch-video--skip-content", ".SeamlessControls--container",
+      ".evidence-overlay"].join(", "),
+    cropToVideo: true,
+  });
+
+  function createVideoSite(window, site, subtitles = window.HDNetflixSubtitles, lineAudioApi = window.HDNetflixAudio) {
     const { document, location } = window;
-    // movieId → { tracks: Map(trackId → { id, closedCaptions, cues }), status, chosen }
+    // movieId → { tracks: Map(trackId → { id, closedCaptions, cues, language }), status, chosen }
     const movies = new Map();
     // Movies this page has moved away from: their late posts are not wanted.
     const retired = new Set();
     const resent = new Set();
     const replays = new Map();
     let watched = null;
+    // The video the page says its player plays, for a site whose address does
+    // not say (YouTube, whose miniplayer plays on other pages).
+    let reported = null;
+    let videoInfo = "";
+    // How far the <video> runs from the episode once an ad has played, as
+    // the page says (Netflix).
+    let clockOffsetMs = 0;
     // Hover pause, which content.js turns on with the switch. `held` while
     // the pause this reader asked for, or kept through a recording, is in
     // force; `restoring` from a replay's answer until the page's seek back has
@@ -49,21 +96,31 @@
     let recordings = 0;
     // What the viewer hears, kept while content.js has the switch on.
     let lineAudio = null;
+    // Set once the line audio keeps a line as exact zeros: the video's sound
+    // does not reach Web Audio, as on Netflix in Edge on Windows, where tab
+    // capture still records it. The page's lines are recorded with tab capture
+    // from then on.
+    let copySilent = false;
     const range = document.createRange();
     let dragStyle = null;
     let subtitleOffset = { x: 0, y: 0 };
     let subtitleDrag = null;
     let subtitleClick = false;
+    // What the site draws over its video, hidden while pictures of it are taken.
+    let overVideoStyle = null;
+    let overVideoHidden = 0;
     // The reading language whose subtitle tracks the page posts (docs/languages.md 8.5).
     let subtitleLanguage = "ja";
 
     const command = message => {
-      document.dispatchEvent(new window.CustomEvent(COMMAND_EVENT, { detail: JSON.stringify(message) }));
+      document.dispatchEvent(new window.CustomEvent(site.commandEvent, { detail: JSON.stringify(message) }));
     };
-    const watchedMovie = () => WATCH_PATH.exec(location.pathname)?.[1] ?? null;
+    const watchedMovie = () => (site.reportsVideo ? reported : site.watched(location));
+    // The movie whose sound plays now: none while an ad plays (YouTube).
+    const playingMovie = () => (site.adShowing?.(document) === true ? null : watchedMovie());
 
-    // A new /watch/<id> drops the previous movie's timeline and any resume
-    // this reader still owed it.
+    // A new /watch/<id>, or on YouTube another video, drops the previous
+    // movie's timeline and any resume this reader still owed it.
     function sync() {
       const movieId = watchedMovie();
       if (movieId === watched) return movieId;
@@ -79,9 +136,20 @@
     }
 
     function movie(movieId) {
-      if (!movies.has(movieId)) movies.set(movieId, { tracks: new Map(), status: null, chosen: null });
+      if (!movies.has(movieId)) {
+        // YouTube's page posts the caption files of every player on it, its
+        // previews' too: as the page does, the reader keeps the watched
+        // video's timeline and the latest other one.
+        if (site.reportsVideo) for (const id of movies.keys()) if (id !== watched) movies.delete(id);
+        movies.set(movieId, { tracks: new Map(), status: null, chosen: null });
+      }
       return movies.get(movieId);
     }
+
+    // Why a replay failed, as a reason the note can name: the player is
+    // missing, a reason the site's page gives (YouTube: an ad is playing), or
+    // the replay did not finish.
+    const replayFailure = error => (error === "player" || site.replayErrors?.has(error) ? error : "replay");
 
     function settleReplay(message) {
       const pending = typeof message.id === "string" ? replays.get(message.id) : undefined;
@@ -92,12 +160,18 @@
         pending.resolve(message.anchors.filter(pair => Array.isArray(pair) && pair.length === 2
           && pair.every(Number.isFinite)));
       } else {
-        pending.reject(Object.assign(new Error(`Netflix's player could not replay the line (${message.error}).`),
-          { code: message.error === "player" ? "player" : "replay" }));
+        pending.reject(Object.assign(new Error(`${site.name}'s player could not replay the line (${message.error}).`),
+          { code: replayFailure(message.error) }));
       }
       // The page restores the viewer's state as it answers; its seek back
       // reports itself afterwards. Playing on seeks nowhere.
       restoring = !pending.playOn;
+    }
+
+    function reportVideo(message) {
+      reported = typeof message.movieId === "string" && site.movieId.test(message.movieId) ? message.movieId : null;
+      videoInfo = reported === null ? "" : [message.title, message.author]
+        .filter(value => typeof value === "string" && value.trim()).map(value => value.trim()).join(" - ");
     }
 
     // Everything the page posts is checked before it is used: any script on
@@ -110,18 +184,26 @@
         return;
       }
       if (!message || typeof message !== "object") return;
+      // A page that says which video its player plays (YouTube).
+      if (site.reportsVideo && message.kind === "video") {
+        reportVideo(message);
+      }
+      if (message.kind === "clock") {
+        if (Number.isFinite(message.offsetMs)) clockOffsetMs = message.offsetMs;
+        return;
+      }
       sync();
       if (message.kind === "replay") {
         settleReplay(message);
         return;
       }
-      if (typeof message.movieId !== "string" || !MOVIE_ID.test(message.movieId) || retired.has(message.movieId)) return;
-      if (message.kind === "status" && STATUSES.has(message.subtitles)) {
+      if (typeof message.movieId !== "string" || !site.movieId.test(message.movieId) || retired.has(message.movieId)) return;
+      if (message.kind === "status" && site.statuses.has(message.subtitles)) {
         movie(message.movieId).status ??= message.subtitles;
         return;
       }
       if (message.kind !== "subtitle" || typeof message.trackId !== "string" || message.trackId === ""
-          || typeof message.closedCaptions !== "boolean" || !FORMATS.has(message.format)
+          || typeof message.closedCaptions !== "boolean" || !site.formats.has(message.format)
           || typeof message.text !== "string") return;
       let cues;
       try {
@@ -131,7 +213,10 @@
         return;
       }
       movie(message.movieId).tracks.set(message.trackId, { id: message.trackId, closedCaptions: message.closedCaptions,
-        cues: cues.map(cue => ({ ...cue, key: subtitles.normaliseCueText(cue.text) })) });
+        cues: cues.map(cue => ({ ...cue, key: subtitles.normaliseCueText(cue.text) })),
+        // The track's language, where the page names it (YouTube).
+        ...(site.trackLanguage && typeof message.language === "string" && LANGUAGE_TAG.test(message.language)
+          ? { language: message.language } : {}) });
     }
 
     function visibleText(element) {
@@ -143,23 +228,48 @@
       return text;
     }
 
-    const mainVideo = () => document.querySelector(".watch-video video") ?? document.querySelector("video");
+    const mainVideo = () => site.video(document);
     // The line audio keeps the player's sound only, not a preview's on another page.
     const watchVideo = () => (watchedMovie() === null ? null : mainVideo());
 
     function mediaTimeMs() {
       const video = mainVideo();
-      return video && Number.isFinite(video.currentTime) ? Math.round(video.currentTime * 1000) : null;
+      return video && Number.isFinite(video.currentTime) ? Math.round(video.currentTime * 1000 - clockOffsetMs) : null;
     }
 
     // What the reader saw when the popup opened: the subtitle line under the
-    // pointer and the video's time. Null for anything but Netflix's subtitles.
+    // pointer and the video's time. Null for anything but the site's
+    // subtitles, and for an ad's own captions (YouTube). Where only a lookup of
+    // a subtitle pauses the video (YouTube), this is that lookup: content.js
+    // observes the root lookup as it shows its popup.
     function observe(element) {
-      const subtitle = element?.closest?.(".player-timedtext");
-      if (!subtitle) return null;
-      const container = element.closest(".player-timedtext-text-container") ?? subtitle;
+      const subtitle = element?.closest?.(site.subtitle);
+      if (!subtitle || site.adShowing?.(document) === true) return null;
+      if (!site.pauseOnLookup && !hovering) pauseIfPlaying();
+      const container = element.closest(site.line) ?? subtitle;
+      let miscInfo = videoInfo;
+      if (site.title) {
+        const title = document.querySelector(site.title);
+        const parts = [];
+        if (title) {
+          const walker = document.createTreeWalker(title, SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            const part = node.textContent.trim();
+            if (part) parts.push(part);
+          }
+        }
+        miscInfo = parts.join(" - ");
+      }
       return { movieId: sync(), mediaTimeMs: mediaTimeMs(), lineText: visibleText(container),
-        hoveredText: visibleText(element) };
+        hoveredText: visibleText(element), ...(miscInfo ? { miscInfo } : {}) };
+    }
+
+    // The language of the track whose line `element` is, where the page names
+    // it (YouTube): the reader keeps one track per video, the one on screen.
+    function captionLanguage(element) {
+      if (!site.trackLanguage || !element?.closest?.(site.subtitle)) return null;
+      const tracks = [...(movies.get(sync())?.tracks.values() ?? [])];
+      return tracks.at(-1)?.language ?? null;
     }
 
     function askAgain(movieId) {
@@ -203,17 +313,18 @@
       return { reason: ambiguous ? "ambiguous" : "no-match" };
     }
 
-    // The mining request's Netflix fields. `sentence` is the root lookup's
-    // candidate, whose sentence becomes the whole cue; nested lookups keep
-    // their own sentence and inherit only the cue.
+    // The mining request's fields for the site (`netflix`, `youtube`).
+    // `sentence` is the root lookup's candidate, whose sentence becomes the
+    // whole cue; nested lookups keep their own sentence and inherit only the cue.
     function miningFields(observation, sentence = null) {
       if (!observation) return {};
+      const metadata = observation.miscInfo ? { miscInfo: observation.miscInfo } : {};
       const resolved = resolve(observation);
-      if (!resolved.cue) return { netflix: { unavailable: resolved.reason } };
+      if (!resolved.cue) return { [site.field]: { unavailable: resolved.reason }, ...metadata };
       const { movieId, startMs, endMs, text } = resolved.cue;
       // A candidate of a language pack joins the cue's lines with its joiner.
       const whole = sentence ? subtitles.cueSentence(text, sentence.sentence, sentence.matchOffset, sentence.lineJoiner) : null;
-      return { netflix: { cue: { movieId, startMs, endMs } }, ...whole };
+      return { [site.field]: { cue: { movieId, startMs, endMs } }, ...whole, ...metadata };
     }
 
     // Has the page play the cue's line at 1×: from just before it, or with
@@ -230,7 +341,7 @@
       return new Promise((resolveReplay, rejectReplay) => {
         const timer = window.setTimeout(() => {
           replays.delete(id);
-          rejectReplay(Object.assign(new Error("Netflix's player did not finish replaying the line."), { code: "replay" }));
+          rejectReplay(Object.assign(new Error(`${site.name}'s player did not finish replaying the line.`), { code: "replay" }));
         }, cue.endMs - cue.startMs + 2 * padMs + REPLAY_SLACK_MS);
         replays.set(id, { resolve: resolveReplay, reject: rejectReplay, timer, playOn });
         command({ type: "replay", id, startMs: cue.startMs, endMs: cue.endMs, padMs, keepPaused: hoverPause,
@@ -241,24 +352,83 @@
     // The hidden extension frame that records the tab (netflix-capture.js).
     function recorderFrame() {
       const frame = document.createElement("iframe");
-      frame.src = window.chrome.runtime.getURL("netflix-recorder.html");
+      frame.src = window.chrome.runtime.getURL(site.recorderPage);
       frame.setAttribute("aria-hidden", "true");
       frame.tabIndex = -1;
       frame.style.setProperty("display", "none", "important");
-      // Outside Netflix's own app root, so its rendering cannot remove it.
+      // Outside the site's own app root, so its rendering cannot remove it.
       document.documentElement.append(frame);
       return frame;
     }
 
+    // Where the video's picture is in the viewport, as fractions of it, with
+    // the viewport's aspect ratio, so a picture of a page with more than its
+    // player keeps only the video (YouTube), and one of a player whose shape
+    // is not the video's loses the bars beside it (Netflix). A video shows its
+    // picture whole and centred in its box unless the page has it fill or
+    // cover the box, and one with no picture yet has only its box.
+    function videoCrop() {
+      const video = mainVideo();
+      const box = video?.getBoundingClientRect();
+      const { innerWidth: width, innerHeight: height } = window;
+      if (!box || width <= 0 || height <= 0) return null;
+      let picture = box;
+      if (video.videoWidth > 0 && video.videoHeight > 0 && window.getComputedStyle(video).objectFit === "contain") {
+        const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight);
+        const shownWidth = video.videoWidth * scale;
+        const shownHeight = video.videoHeight * scale;
+        const pictureLeft = box.left + (box.width - shownWidth) / 2;
+        const pictureTop = box.top + (box.height - shownHeight) / 2;
+        picture = { left: pictureLeft, top: pictureTop, right: pictureLeft + shownWidth, bottom: pictureTop + shownHeight };
+      }
+      const left = Math.max(0, picture.left / width);
+      const top = Math.max(0, picture.top / height);
+      const right = Math.min(1, picture.right / width);
+      const bottom = Math.min(1, picture.bottom / height);
+      return right > left && bottom > top ? { left, top, width: right - left, height: bottom - top, aspect: width / height } : null;
+    }
+
+    // While a picture of the video is taken, a screenshot or a GIF's replay,
+    // what the site draws over the video (`overVideo`) is hidden, at once
+    // rather than by its own fade, so it has gone before the capture. Counted
+    // like the reader's own concealment, so one picture cannot show it again
+    // while another is being taken.
+    async function hideOverVideo(during) {
+      if (!site.overVideo) return during();
+      if (overVideoHidden === 0) {
+        overVideoStyle = document.createElement("style");
+        overVideoStyle.textContent = `${site.overVideo} { opacity: 0 !important; transition: none !important; }`;
+        document.documentElement.append(overVideoStyle);
+      }
+      overVideoHidden += 1;
+      try {
+        return await during();
+      } finally {
+        overVideoHidden -= 1;
+        if (overVideoHidden === 0) {
+          overVideoStyle.remove();
+          overVideoStyle = null;
+        }
+      }
+    }
+
+    // A screenshot for a note from the site's subtitles: `capture` asks the
+    // worker for it, cropped to where the video's picture is, while what the
+    // site draws over the video is hidden.
+    function screenshot(capture) {
+      return hideOverVideo(() => capture(videoCrop()));
+    }
+
     // Records the cue's line with tab capture: a recorder frame opens the tab's
     // stream, the page replays the line, then the frame cuts the clip (with
-    // audio unset, no WAV; with gif set, a looping GIF of the line) and the
-    // worker holds its files for the note. Resolves with { audio, gif } for
-    // the fields, or with why there is none.
+    // audio unset, no sentence audio; with gif set, a looping GIF of the line)
+    // and the worker holds its files for the note. Resolves with { audio, gif }
+    // for the fields, or with why there is none.
     async function recordTab(cue, { send, templateId, audio, gif }) {
       const frame = recorderFrame();
       try {
-        const started = await send("hd_netflix_capture_start", { cue, audio, gif });
+        const crop = site.cropToVideo && gif ? videoCrop() : null;
+        const started = await send(site.requests.start, { cue, audio, gif, ...(crop ? { crop } : {}) });
         if (typeof started.unavailable === "string") return { unavailable: started.unavailable };
         if (typeof started.sessionId !== "string" || !Number.isFinite(started.padMs)) {
           throw new TypeError("the recording did not start.");
@@ -267,10 +437,10 @@
         try {
           anchors = await replay(cue, started.padMs);
         } catch (error) {
-          await send("hd_netflix_capture_cancel", { sessionId: started.sessionId }).catch(() => {});
-          return { unavailable: error.code === "player" ? "player" : "replay" };
+          await send(site.requests.cancel, { sessionId: started.sessionId }).catch(() => {});
+          return { unavailable: replayFailure(error.code) };
         }
-        return await send("hd_netflix_capture_finish", { sessionId: started.sessionId, anchors, templateId });
+        return await send(site.requests.finish, { sessionId: started.sessionId, anchors, templateId });
       } finally {
         frame.remove();
       }
@@ -305,30 +475,42 @@
     }
 
     // A clip of the line for its {sentence-audio} field: held by the worker,
-    // or why there is none.
-    async function holdLine(clip, { send, templateId }) {
+    // or why there is none. Its MP3 encoder (sentence-audio.js) loads with the
+    // first line the page adds.
+    async function holdLine(clip, { send, templateId, encoding }) {
       if (clip === null) return { unavailable: "unheard" };
-      if (lineAudioApi.isSilent(clip.samples)) return { unavailable: "silent" };
-      const held = await send("hd_netflix_line_audio", { data: lineAudioApi.wavBase64(clip), templateId });
+      const { sentenceAudioBase64 } = await import(window.chrome.runtime.getURL("sentence-audio.js"));
+      const data = await sentenceAudioBase64(clip.samples, clip.sampleRate, encoding);
+      const held = await send(site.requests.lineAudio, { data, templateId });
       return typeof held.unavailable === "string" ? { unavailable: held.unavailable }
         : { token: held.token, filename: held.filename };
+    }
+
+    // A tab recording of the cue's line with Hachidori's overlays concealed;
+    // a GIF's replay also hides what the site draws over its video.
+    function captureTab(cue, { conceal, ...recording }) {
+      const concealed = () => conceal(() => recordTab(cue, recording));
+      return recording.gif ? hideOverVideo(concealed) : concealed();
     }
 
     // Records the cue's line for the fields that map it: `audio` for
     // {sentence-audio}, `gif` for {gif}. Sentence audio comes from what the
     // viewer heard, played on or replayed if need be, while the line audio
     // keeps the video's sound; tab capture records a GIF, and the audio too
-    // otherwise. `conceal` hides Hachidori's overlays around tab capture only.
+    // otherwise or once the line audio has kept a line as exact zeros.
+    // `conceal` hides Hachidori's overlays around tab capture only.
     // Resolves with { audio, gif } for the fields, or with why there is none.
-    async function record(cue, { send, templateId, audio = true, gif = false, conceal = during => during() }) {
+    async function record(cue, { send, templateId, audio = true, gif = false, encoding, conceal = during => during() }) {
       recordings += 1;
       try {
-        if (!audio || lineAudio?.ready() !== true) return await conceal(() => recordTab(cue, { send, templateId, audio, gif }));
+        if (!audio || copySilent || lineAudio?.ready() !== true) {
+          return await captureTab(cue, { send, templateId, audio, gif, conceal });
+        }
         let clip = await heardLine(cue);
         const result = {};
         if (gif) {
           try {
-            const recorded = await conceal(() => recordTab(cue, { send, templateId, audio: false, gif }));
+            const recorded = await captureTab(cue, { send, templateId, audio: false, gif, conceal });
             result.gif = typeof recorded.unavailable === "string" ? { unavailable: recorded.unavailable } : recorded.gif;
           } catch (error) {
             // The GIF and the sentence audio are recorded apart, so a failed
@@ -340,7 +522,13 @@
         }
         try {
           clip ??= await playLine(cue);
-          result.audio = await holdLine(clip, { send, templateId });
+          if (clip !== null && lineAudioApi.isSilent(clip.samples)) {
+            copySilent = true;
+            const recorded = await captureTab(cue, { send, templateId, audio: true, gif: false, conceal });
+            result.audio = typeof recorded.unavailable === "string" ? { unavailable: recorded.unavailable } : recorded.audio;
+          } else {
+            result.audio = await holdLine(clip, { send, templateId, encoding });
+          }
         } catch (error) {
           result.audio = { unavailable: error.code ?? error.message };
         }
@@ -357,7 +545,7 @@
     // subtitle box's text, which also span the gap between its lines. A layer
     // with no line showing has no text, so no bounds.
     function subtitleAt(x, y) {
-      for (const box of document.querySelectorAll(".player-timedtext .player-timedtext-text-container")) {
+      for (const box of document.querySelectorAll(`${site.subtitle} ${site.line}`)) {
         let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
         const walker = document.createTreeWalker(box, SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -378,12 +566,13 @@
     // creates, without overwriting its own inline positioning or transforms.
     // Offsets belong to this page session; switching the feature off restores
     // Netflix's layout and switching it back on keeps the chosen position.
+    // YouTube drags its own captions, so only a site with `drag` gets this.
     function setSubtitleDragging(enabled) {
       if (enabled === true) {
-        if (dragStyle) return;
+        if (dragStyle || !site.drag) return;
         dragStyle = document.createElement("style");
-        dragStyle.textContent = `.player-timedtext { translate: ${subtitleOffset.x}px ${subtitleOffset.y}px !important; }
-          .player-timedtext .player-timedtext-text-container { cursor: grab !important; user-select: none !important; pointer-events: auto !important; }`;
+        dragStyle.textContent = `${site.subtitle} { translate: ${subtitleOffset.x}px ${subtitleOffset.y}px !important; }
+          ${site.subtitle} ${site.line} { cursor: grab !important; user-select: none !important; pointer-events: auto !important; }`;
         document.documentElement.append(dragStyle);
       } else {
         dragStyle?.remove();
@@ -396,7 +585,7 @@
     function startSubtitleDrag(event) {
       if (event.button === 0) subtitleClick = false;
       if (!dragStyle || event.button !== 0 || sync() === null
-          || !event.target.closest?.(".player-timedtext")) return;
+          || !event.target.closest?.(site.subtitle)) return;
       const rect = subtitleAt(event.clientX, event.clientY);
       if (!rect) return;
       subtitleDrag = { ...rect, ...subtitleOffset, clientX: event.clientX, clientY: event.clientY };
@@ -451,8 +640,9 @@
 
     // A keyboard/selection lookup can open without the pointer ever entering
     // the native subtitle bounds. It needs the same pause as a subtitle hover.
+    // An ad's captions are not the video's (YouTube), so nothing pauses an ad.
     function pauseIfPlaying() {
-      if (!hoverPause || sync() === null || held || recordings > 0) return;
+      if (!hoverPause || sync() === null || held || recordings > 0 || site.adShowing?.(document) === true) return;
       const video = mainVideo();
       if (video === null || video.paused) return;
       held = true;
@@ -468,7 +658,7 @@
       else if (replays.size === 0 && !(restoring && event.type === "seeking")) held = false;
     }
 
-    // content.js turns hover pause on and off with the Netflix mining switch.
+    // content.js turns hover pause on and off with the site's mining switch.
     // Turned off, it forgets a pause in force rather than resuming it.
     function setHoverPause(enabled) {
       hoverPause = enabled === true;
@@ -481,35 +671,39 @@
     // stops keeping the video's sound and frees what it kept.
     function setLineAudio(enabled) {
       if (enabled === true) {
-        lineAudio ??= lineAudioApi.createLineAudio(window, { video: watchVideo, movie: watchedMovie });
+        lineAudio ??= lineAudioApi.createLineAudio(window, { video: watchVideo, movie: playingMovie,
+          scriptCopy: site.scriptLineAudio === true });
         lineAudio.start();
       } else {
         lineAudio?.stop();
       }
     }
 
-    document.addEventListener(PAGE_EVENT, event => {
+    document.addEventListener(site.pageEvent, event => {
       if (typeof event.detail === "string") accept(event.detail);
     });
     // Window capture runs before the reader's selection gestures and Netflix's
     // player controls. Only a press on the actual subtitle text starts a drag.
-    window.addEventListener("mousedown", startSubtitleDrag, true);
+    if (site.drag) window.addEventListener("mousedown", startSubtitleDrag, true);
     window.addEventListener("mousemove", pointerMoved, true);
-    window.addEventListener("mouseup", endSubtitleDrag, true);
-    window.addEventListener("blur", () => { subtitleDrag = null; subtitleClick = false; });
-    window.addEventListener("click", event => {
-      if (!subtitleClick || event.button !== 0) return;
-      subtitleClick = false;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    }, true);
+    if (site.drag) {
+      window.addEventListener("mouseup", endSubtitleDrag, true);
+      window.addEventListener("blur", () => { subtitleDrag = null; subtitleClick = false; });
+      window.addEventListener("click", event => {
+        if (!subtitleClick || event.button !== 0) return;
+        subtitleClick = false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }, true);
+    }
     for (const type of ["play", "seeking", "seeked"]) document.addEventListener(type, videoChanged, true);
     window.addEventListener(POPUP_SHOWN_EVENT, () => {
       if (popupOpen) return;
       popupOpen = true;
       // If the viewer played on while still hovering, opening its popup does
-      // not undo that choice. A lookup with no subtitle hover pauses afresh.
-      if (!hovering) pauseIfPlaying();
+      // not undo that choice. A lookup with no subtitle hover pauses afresh:
+      // on Netflix any lookup, elsewhere one of a subtitle line (observe).
+      if (!hovering && site.pauseOnLookup) pauseIfPlaying();
     });
     window.addEventListener(POPUP_HIDDEN_EVENT, () => {
       popupOpen = false;
@@ -526,8 +720,17 @@
       command({ type: "language", language: code });
     }
 
-    return { observe, resolve, miningFields, record, setHoverPause, setLineAudio, setSubtitleDragging, setSubtitleLanguage };
+    // A page that says which video its player plays is asked once now, in
+    // case it said so before this reader listened.
+    if (site.reportsVideo) command({ type: "state" });
+
+    return { observe, resolve, miningFields, record, screenshot, setHoverPause, setLineAudio, setSubtitleDragging,
+      setSubtitleLanguage, captionLanguage };
   }
 
-  globalThis.HDNetflix = { ...createNetflix(globalThis), createNetflix };
+  const createNetflix = (window, subtitles, lineAudioApi) => createVideoSite(window, NETFLIX, subtitles, lineAudioApi);
+  globalThis.HDVideoSite = { createVideoSite };
+  // Netflix's reader, on Netflix: youtube.js loads this file for YouTube's,
+  // which youtube-content.js creates.
+  if (globalThis.location?.hostname === "www.netflix.com") globalThis.HDNetflix = { ...createNetflix(globalThis), createNetflix };
 }());

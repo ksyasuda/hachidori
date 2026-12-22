@@ -6,6 +6,25 @@ import "../extension/reader-options.js";
 const { DEFAULT_OPTIONS, DEFINITION_LOOKUP_MODES, KEYBIND_TOGGLE_OPTIONS, normaliseKanjiSelection, normaliseOptions,
   projectStoredOptions, resolveKanjiDictionary, validateOptionsPatch } = globalThis.HDReaderOptions;
 
+test("activation accepts keyboard keys beyond the preset list and the right mouse button", () => {
+  for (const activationKey of ["CapsLock", "Pause", "é", "変換", "MouseRight"]) {
+    assert.equal(normaliseOptions({ activationKey }).activationKey, activationKey);
+    assert.deepEqual(validateOptionsPatch({ activationKey }), { activationKey });
+  }
+});
+
+test("video media settings round-trip through the shared options and reject unsupported formats", () => {
+  const patch = { videoAudioFormat: "opus", videoAudioBitrate: 96, videoImageFormat: "avif", videoImageQuality: 85 };
+  assert.deepEqual(validateOptionsPatch(patch), patch);
+  for (const [key, value] of Object.entries(patch)) {
+    assert.equal(projectStoredOptions(patch)[key], value);
+    assert.ok(globalThis.HDReaderOptions.GLOBAL_OPTION_KEYS.includes(key));
+  }
+  assert.equal(normaliseOptions({ videoImageFormat: "png" }).videoImageFormat, "gif");
+  assert.throws(() => validateOptionsPatch({ videoAudioFormat: "wav" }), /invalid reader option/u);
+  assert.throws(() => validateOptionsPatch({ videoImageQuality: 101 }), /invalid reader option/u);
+});
+
 function dictionary(id, title, counts = {}) {
   return { id, title, enabled: true, termCount: 0, frequencyCount: 0, pitchCount: 0, kanjiCount: 0, ...counts };
 }
@@ -137,16 +156,16 @@ test("the image hover preview defaults to large images and keeps only its three 
   assert.ok(DESIGN_OPTION_KEYS.includes("imageHoverPreview"), "Design's reset restores it");
 });
 
-test("compact glossaries default off and keep only Yomitan's two popup layout values", () => {
+test("compact glossaries default off and keep only Yomitan's three layout values", () => {
   const { GLOSSARY_LAYOUT_MODES, DESIGN_OPTION_KEYS } = globalThis.HDReaderOptions;
   assert.equal(DEFAULT_OPTIONS.glossaryLayoutMode, "default");
-  assert.deepEqual(GLOSSARY_LAYOUT_MODES, ["default", "compact"]);
+  assert.deepEqual(GLOSSARY_LAYOUT_MODES, ["default", "compact", "compact-popup-anki"]);
   assert.equal(normaliseOptions({}).glossaryLayoutMode, "default", "missing");
   for (const mode of GLOSSARY_LAYOUT_MODES) {
     assert.equal(normaliseOptions({ glossaryLayoutMode: mode }).glossaryLayoutMode, mode);
     assert.deepEqual(validateOptionsPatch({ glossaryLayoutMode: mode }), { glossaryLayoutMode: mode });
   }
-  for (const garbage of ["bogus", true, null, "Compact", "compact-popup-anki"]) {
+  for (const garbage of ["bogus", true, null, "Compact", "compact-popup"]) {
     assert.equal(normaliseOptions({ glossaryLayoutMode: garbage }).glossaryLayoutMode, "default",
       `garbage ${JSON.stringify(garbage)}`);
     assert.throws(() => validateOptionsPatch({ glossaryLayoutMode: garbage }), /invalid reader option/);
@@ -241,6 +260,16 @@ test("hover scan delays stay immediate by default and the definition delay follo
     { scanDelayMs: 5000, definitionScanDelayMs: 0 });
   assert.equal(normaliseOptions({ hoverDelayMs: 250 }).scanDelayMs, 0, "the retired hover delay is not revived");
   assert.ok(!KEYBIND_TOGGLE_OPTIONS.includes("scanDelayMs") && !KEYBIND_TOGGLE_OPTIONS.includes("definitionScanDelayMs"));
+});
+
+// Issue #769: Reading → Search page → Convert romaji to kana, on as Yomitan's
+// general.enableWanakana is, and global like the page's other options.
+test("the search page converts romaji until switched off", () => {
+  assert.equal(DEFAULT_OPTIONS.searchRomajiConversion, true);
+  assert.equal(normaliseOptions({ searchRomajiConversion: "no" }).searchRomajiConversion, true, "garbage");
+  assert.deepEqual(validateOptionsPatch({ searchRomajiConversion: false }), { searchRomajiConversion: false });
+  assert.ok(globalThis.HDReaderOptions.GLOBAL_OPTION_KEYS.includes("searchRomajiConversion"));
+  assert.ok(KEYBIND_TOGGLE_OPTIONS.includes("searchRomajiConversion"), "Toggle option can flip it");
 });
 
 // Issue #656: Reading → Search page's click lookups, off as Yomitan's

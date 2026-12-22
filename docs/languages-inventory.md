@@ -22,37 +22,43 @@ requires, or the pack field that replaces a hard-coded Japanese value.
 | `maxResults` (32) | Reading → Results | None | P |
 | `hoverEnabled` (true) | Reading → Enable lookups; toolbar "Japanese lookups"; Alt+Delete | Labels name Japanese | G; label names the language (7.4) |
 | `onlyScanJapaneseText` (true) | Reading → "Japanese text only" `#opt-japanese-only` | `JAPANESE_CHARACTER_PATTERN` (content-scan.js:22) | P; predicate = pack `text.pattern`; label per language |
+| `googleDocs` (true) | Reading → Scanning → Look up words in Google Docs | None | G; the imposter takes the run's direction |
 | `personalDictionaryEnabled` (true) | Dictionaries → Personal dictionary | Personal package is Japanese by invariant | P; personal dictionary per language (15) |
 | `showNoResultNotice` (true) | Dictionaries → Personal dictionary | None | P |
-| `lookupMode` (activationSticky) | Reading → Activation | None | G |
-| `activationKey` (Shift) | Reading → Activation | None | G |
-| `definitionLookupMode` (inherit) | Reading → Activation | None | G |
-| `scanDelayMs` (0) | Reading → Activation | Hint "hover over Japanese text" | G; hint names the language |
-| `definitionScanDelayMs` (null) | Reading → Activation | None | G |
-| `popupHideDelayMs` (160) | Reading → Activation | None | G |
-| `hidePopupOnCursorExit` (false) | Reading → Activation | None | G |
-| `hidePopupOnCursorExitDelayMs` (160) | Reading → Activation | None | G |
+| `lookupMode` (activationSticky) | Reading → Activation | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `activationKey` (Shift) | Reading → Activation | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `definitionLookupMode` (inherit) | Reading → Activation | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `scanDelayMs` (0) | Reading → Activation | Hint "hover over Japanese text" | P; hint names the language |
+| `definitionScanDelayMs` (null) | Reading → Activation | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `popupHideDelayMs` (160) | Reading → Activation | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `hidePopupOnCursorExit` (false) | Reading → Activation | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `hidePopupOnCursorExitDelayMs` (160) | Reading → Activation | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
 | `showMetadataOnlyResults` (false) | Reading → Results | Frequency/pitch-only terms; text themes turn it off (`DEFINITION_ONLY_RENDERERS`, content.js) | P |
-| `popupNestingMaxDepth` (10) | Reading → Child popups | None | G |
+| `popupNestingMaxDepth` (10) | Reading → Child popups | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
 | `popupTheme` (default) | Design → Theme Store | Themes hard-code Japanese typography | P |
 | `popupThemeVariant` (auto) | Design → Colours | None | P |
-| `popupToolbarPosition` (auto) | Design | None | G (geometry) |
+| `popupToolbarPosition` (auto) | Design | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
 | `customPopupCss` ("") | Design → Custom CSS | None | G; can target `[data-hd-language]` |
-| `customPopupJavascript` ("") | Design → Custom JavaScript | None | G |
+| `userScripts` ([]) | Advanced → User scripts; replaced `customPopupJavascript` (Design → Custom JavaScript), which migrates into it | None | G |
 | `customLinks` ([]) | derived from `customButtons` | `%w`, `%r` word and reading | P (derived) |
 | `customButtons` ([]) | Design → Custom buttons; placeholder "Search Jisho" | Link targets are language sites | P |
 | `audioSources` (speech: reading) | Audio | `text-to-speech-reading`; speech is `ja-JP` (speech.js:30-35) | P; pack default source and speech language (13) |
 | `audioAutoplay` (false) | Audio | None | P |
 | `anki` (url, apiKey, templates) | Anki | Template fields include reading/pitch; presets are Japanese note types | url, apiKey G; templates P (12) |
 | `smallerAnkiCards` (false) | Anki | Help mentions furigana | G |
-| `experimental` (flags) | Advanced → Experimental | Netflix flag text says Japanese subtitles | G; Netflix uses pack `bcp47` (8.5) |
-| `popupWidthPx` (560) | Design | None | G (geometry) |
-| `popupHeightPx` (420) | Design | None | G |
-| `popupScalePercent` (100) | Design | None | G |
+| `youtubeMining` (true) | Anki → Video mining → YouTube mining | None | G; captions take their track's language (8.5) |
+| `experimental` (flags) | Advanced → Experimental | Netflix flag text says Japanese subtitles | G; Netflix uses pack `bcp47` (8.5); `multipleLanguages` reveals Advanced → Languages and, off, makes lookups Japanese (16.3) |
+| `popupWidthPx` (560) | Design | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `popupHeightPx` (420) | Design | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
+| `popupScalePercent` (100) | Design | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
 | `popupOpacityPercent` (85) | Design (theme-declared) | None | P |
-| `sourceHighlightEnabled` (true) | Design | None | G |
+| `sourceHighlightEnabled` (true) | Design | None | P; how a profile is read ([profiles.md](profiles.md) 7) |
 | `showPopupAudioButton` (true) | Audio | None | P |
 | `popupColumns` (1) | Design (Default) | None | P |
+| `videoAudioFormat` (mp3) | Anki → Video mining | Shared by YouTube and Netflix | G; media encoding is independent of the language |
+| `videoAudioBitrate` (64) | Anki → Video mining | kbit/s | G; media encoding is independent of the language |
+| `videoImageFormat` (gif) | Anki → Video mining | Shared by YouTube and Netflix | G; media encoding is independent of the language |
+| `videoImageQuality` (70) | Anki → Video mining | WebP and AVIF quality | G; media encoding is independent of the language |
 | `glossaryLayoutMode` (default) | Design | `" \| "` separator neutral | P |
 | `showLookupCounts` (true) | Reading → Lookup history | Counts keyed by `[term, reading]` | P; counts per language (15) |
 | `definitionBlurCountEnabled` (false) | Reading → Definition blur | None | P |
@@ -71,6 +77,7 @@ requires, or the pack field that replaces a hard-coded Japanese value.
 | `wordHighlightKnown` (false) | Reading → Word highlighting | None | P; requires `wordHighlighting`, neutral false |
 | `wordHighlightIgnored` (false) | Reading → Word highlighting | None | P; requires `wordHighlighting`, neutral false |
 | `wordHighlightStyle` (underline) | Reading → Word highlighting | None | P; requires `wordHighlighting`, neutral underline |
+| `wordHighlightNoteTypes` ([]) | Reading → Word highlighting → Other note types | None | P; requires `wordHighlighting`, neutral [] (a language's premade decks are its own) |
 | `showCompactDefinitionSummary` (false) | Design (Default) | Sanseido/Jitendex heuristics; letter class is Latin/kana/Han only (popup.js:163-164) | P; letter class extended with the pack's script |
 | `compactDefinitionSummaryCount` (3) | Design | None | P |
 | `compactDefinitionSummaryDictionary` ("") | Design | Title reference; first install picks Jitendex | P |
@@ -88,6 +95,7 @@ requires, or the pack field that replaces a hard-coded Japanese value.
 | `showPitchAccentText` (true) | Design | Downstep text over kana | P; requires `pitchAccent`, neutral false |
 | `showPitchAccentPosition` (true) | Design | Downstep number | P; requires `pitchAccent`, neutral false |
 | `showPitchAccentGraph` (false) | Design | Mora graph | P; requires `pitchAccent`, neutral false |
+| `pitchAccentLongEi` (false) | Design → Show えい as a long vowel | Kana: an い after an え-row mora | P; requires `pitchAccent`, neutral false |
 | `showPitchAccentColors` (false) | Design | jp-mining-note pitch colours | P; requires `pitchAccent`, neutral false |
 | `hidePopupGrammarTags` (true) | Design → Show grammar tags | Tag vocabulary of the dictionaries | P |
 | `kanjiClickDictionary` ("") | Design → Clicked-kanji dictionary | Han characters open the kanji view | P; requires `characterView`, neutral ""; label from pack |
@@ -100,13 +108,14 @@ requires, or the pack field that replaces a hard-coded Japanese value.
 | `dictionaryIndexStorage` (auto) | Advanced → Memory | None | G |
 | `showToolbarSearchButton` (true) | Reading → Search page | None | G |
 | `searchClickLookup` (false) | Reading → Search page | None | G |
+| `searchRomajiConversion` (true) | Reading → Search page | Japanese (applies only while the search page reads Japanese) | G |
 | `searchWindowWidthPx` (600) | Reading → Search page | None | G |
 | `searchWindowHeightPx` (640) | Reading → Search page | None | G |
 | `searchHistoryEnabled` (false) | Advanced → Search history | None; the history keeps lines of every language | G |
 | `searchHistoryLimit` (10000) | Advanced → Search history | None | G |
 | `keybinds` (Yomitan defaults) | Keybinds | Toggle option may name gated keys | G; gated keys not offered (7.3) |
-| new `profiles` (not an option key) | Settings Language menu and dialog | — | structure of `options` (4.1) |
-| new `languageSelection.activeProfileId`, `.autoSwitch` | toolbar, shortcut, Settings **Use for lookups**, Reading → Scanning | — | installation-local key (4.4) |
+| new `profiles` (not an option key) | Advanced → Languages | — | structure of `options` (4.1) |
+| new `languageSelection.activeProfileId`, `.autoSwitch`, `.rules` | toolbar, shortcut, Advanced → Languages (**Use for lookups**, Switch language automatically, Language rules) | — | installation-local key (4.4) |
 
 Retired keys (`modifier`, `definitionBlurEnabled`, `hoverDelayMs`,
 `experimental.smallerAnkiCards`) keep their migrations and are read from the
@@ -128,7 +137,7 @@ top level of a single-profile record.
 | `wordStatusOverrides` known/ignored headwords; written by `hd_word_status_override`, the erase in `hd_profile_cas`, the restore | word-status-overrides.js:17, 27-60; background-requests.js:158-167 | No language key; helpers return only `revision`, `known`, `ignored` | L; every writer keeps `languages` through one helper (4.3) |
 | `ankiDuplicateIndex`: one `snapshot` and one `attempt`, for the first Template's source | anki-index-cache.js:28-57, 180, 226, 366-390 | One Template list | Today's record with one source; one snapshot per source key with several (4.3, 12) |
 | new `languageSelection` | — | — | Installation-local active profile and automatic switching; not mirrored, not backed up (4.4) |
-| `setupState`, `recommendedDictionarySelections` | setup-state.js:6-8 | Japanese catalogue ids | G; non-Japanese first run records no catalogue outcome (16) |
+| `setupState`, `recommendedDictionarySelections` | setup-state.js:6-8 | Japanese catalogue ids | G; another language's setup stages (Resume setup) record no catalogue outcome (16.1) |
 | `automaticBackups`, `sharing`, `sharingLocalState`, `sharingOptionsVersion`, session `backupDownloads`, IndexedDB debug log | backup-automatic.js, background-sharing.js, debug-log.js | None except redaction | G |
 | `OVERLAY_LOCAL_OPTION_KEYS` (includes the profile keys `onlyScanJapaneseText`, `personalDictionaryEnabled`, `showNoResultNotice`, `popupColumns`) | setup-state.js:46-51 | Partition precedent | Kept flat in the overlay's own record and laid over every profile's projection (17.5) |
 | `hd_options_write`, `hd_state_cas`, `hd_apply_state`, `hd_custom_*`, `hd_lookup_stats_*`, `hd_word_status_override` | background-requests.js | No profile dimension | Optional `profileId` (5.2) |
@@ -229,7 +238,7 @@ top level of a single-profile record.
 | Netflix `japanese(track)`, lines joined with `""`, invisible marks stripped, "no Japanese subtitle track" | netflix-page.js:113; netflix-subtitles.js | Japanese subtitles | Pack `bcp47` and `lineJoiner` |
 | Practice passage and probe | startup-practice.js; startup.js:710-740 | Japanese | Pack `sample.practice` |
 | Grammar dictionary: Bee's Ultimate Grammar Dictionary (catalogue source), its `～ている` pointer entries, its own chevron styles | recommended-dictionaries.js; search.js leading `～`; dictionary `styles.css` | Japanese grammar points | Japanese catalogue unchanged; the search page's `～` skip stays for every language (it is punctuation elsewhere) |
-| Yomitan scanner features absent here: word scan resolution, per-language preprocessors, text replacements, configurable sentence terminators, romaji input | yomitan text-scanner.js, translator.js | — | Word resolution and pack preprocessors adopted; the rest not ported |
+| Yomitan scanner features absent here: word scan resolution, per-language preprocessors, text replacements, configurable sentence terminators, romaji input | yomitan text-scanner.js, translator.js | — | Word resolution and pack preprocessors adopted; romaji input on the Japanese search page (#769); the rest not ported |
 
 ## G. Engine and data path
 
@@ -259,7 +268,7 @@ top level of a single-profile record.
 | Startup tagline "Blazing fast, feature rich Japanese dictionary by Bee", practice copy "Hover over Japanese text…" | startup.html:25; startup-practice.js:16-50 | Tagline unchanged; practice copy names the language |
 | Settings empty library "Your Japanese library starts here", glyph `辞` | library-settings.js:669; settings.html:186 | Names the language |
 | Toolbar `aria-label="Japanese lookups"`, hint "Hover over Japanese text to scan" | toolbar.html:14; toolbar.js:37 | Unchanged with one Japanese profile; names the language otherwise (16) |
-| Manifest description "Study Japanese vocabulary…", command "Turn Japanese lookups on or off" | manifest.json:6, 33 | Unchanged (pinned by tests; owner decision) |
+| Manifest description "Study Japanese and other languages…", command "Turn lookups on or off" | manifest.json:6, 36 | Language-neutral since the owner's decision in #640 (2026-11-06); Japanese stays first, as the default language |
 | Activation, highlighting and personal-dictionary hints that say "Japanese text" | settings.html | Name the language |
 | Store listing copy | docs/chrome-web-store.md:230-235 | Unchanged |
 

@@ -88,6 +88,16 @@ async function activationCase() {
   result["configured printable activation keys release by physical code and ignore repeats"] =
     oneTimer && printable !== null && harness.driver.snapshot().popupHidden;
 
+  harness.emitOptions({ ...settings, activationKey: "CapsLock" });
+  key("keydown", "CapsLock", "CapsLock");
+  fire(0);
+  const unlisted = harness.take("hd_lookup");
+  key("keyup", "CapsLock", "CapsLock");
+  if (unlisted) harness.reply(unlisted, { dictionaryCount: 1, results: [harness.term("CapsLock")] });
+  await harness.settle();
+  result["unlisted keyboard keys activate scanning and release pending lookups"] =
+    unlisted !== null && harness.driver.snapshot().popupHidden;
+
   harness.emitOptions({ ...settings, activationKey: "Escape" });
   key("keydown", "Escape", "Escape");
   key("keydown", "Escape", "Escape", { repeat: true });
@@ -831,6 +841,88 @@ async function browserDepartureCase() {
   return result;
 }
 
+// docs/profiles.md 7.2: activation and the popup's size are those of the
+// profile this frame's address and the held keys pick (#796): no key on the
+// video site, Shift elsewhere, and Alt for the profile Alt's rule names.
+async function readerProfileCase() {
+  const result = {};
+  const profile = (id, settings) => ({ id, language: "ja", settings, packSettings: {} });
+  const profiles = [
+    profile("ja", { lookupMode: "activationSticky", activationKey: "Shift", popupWidthPx: 500 }),
+    profile("p-video", { lookupMode: "hover", popupWidthPx: 320 }),
+    profile("p-alt", { lookupMode: "activationSticky", activationKey: "Alt", popupWidthPx: 700 }),
+  ];
+  const harness = await createHarness(undefined, { url: "https://video.example/watch",
+    options: { experimental: { profiles: true }, profiles } });
+  try {
+    const window = harness.popup.ownerDocument.defaultView;
+    const timers = new Map();
+    let nextTimer = 0;
+    window.setTimeout = (callback, delay) => {
+      timers.set(++nextTimer, { callback, delay });
+      return nextTimer;
+    };
+    window.clearTimeout = id => timers.delete(id);
+    const scan = () => {
+      const entry = [...timers].find(([, timer]) => timer.delay === 0);
+      if (entry) {
+        timers.delete(entry[0]);
+        entry[1].callback();
+      }
+      return harness.take("hd_lookup");
+    };
+    const key = (type, held) => window.document.dispatchEvent(
+      new window.KeyboardEvent(type, { key: "Alt", code: "AltLeft", bubbles: true, altKey: held }));
+    const move = () => harness.driver.onMouseMove({ clientX: 200, clientY: 200, target: window.document.body });
+    const show = async request => {
+      harness.reply(request, { dictionaryCount: 1, results: [harness.term("profile")] });
+      await harness.settle();
+    };
+    const close = () => harness.driver.onMouseDown({ target: window.document.body, clientX: 200, clientY: 200 });
+    const width = () => harness.driver.readerOption("popupWidthPx");
+    const rules = list => harness.emitChanges({ languageSelection: { newValue: { revision: list.length + 1,
+      activeProfileId: "ja", autoSwitch: false, rules: list } } });
+    await harness.settle();
+    harness.driver.setScanCandidate(harness.candidate);
+
+    move();
+    result["without a rule the default profile's key gates this site and its popup size applies"] =
+      (scan() === null && width() === 500) || { width: width() };
+
+    const site = { profileId: "p-video", conditions: [{ type: "domain", value: "video.example" }] };
+    rules([site]);
+    await harness.settle();
+    move();
+    const hovered = scan();
+    result["a website rule gives the site its profile's activation and popup size: no key there"] =
+      (hovered !== null && width() === 320 && harness.driver.readerOption("lookupMode") === "hover")
+      || { looked: hovered !== null, width: width() };
+    if (hovered) await show(hovered);
+    close();
+
+    rules([{ profileId: "p-alt", conditions: [{ type: "modifier", key: "Alt" }] }, site]);
+    await harness.settle();
+    const before = width();
+    key("keydown", true);
+    const held = scan();
+    result["holding a rule's key reads as its profile, whose own activation that key satisfies"] =
+      (before === 320 && held !== null && width() === 700 && harness.driver.readerOption("activationKey") === "Alt")
+      || { before, looked: held !== null, width: width() };
+    if (held) await show(held);
+    key("keyup", false);
+    move();
+    result["a popup that stays open keeps the profile it was opened under after the key is released"] =
+      (!harness.driver.snapshot().popupHidden && width() === 700) || { hidden: harness.driver.snapshot().popupHidden, width: width() };
+    close();
+    move();
+    result["once it closes, the reader returns to the profile the address picks"] =
+      (harness.driver.snapshot().popupHidden && width() === 320) || { hidden: harness.driver.snapshot().popupHidden, width: width() };
+  } finally {
+    harness.close();
+  }
+  return result;
+}
+
 // Issue #357: a held mouse button scans as a held key does. Its capture-phase
 // press claims an overlay host's window, and it cancels only the native
 // actions that would act on the same press.
@@ -918,6 +1010,17 @@ async function activationButtonCase() {
         || { gated, atBubble, first: first !== null, opened, moved: moved !== null,
           releasePrevented: released.defaultPrevented, keptAtRelease, hidTimer, closed, published };
     }
+
+    reset({ lookupMode: "activation", activationKey: "MouseRight" });
+    press(2, 2);
+    const menu = mouse("contextmenu", { button: 2, buttons: 2 });
+    fire(0);
+    const rightLookup = await answer("食べる");
+    release(2);
+    const rightClick = mouse("auxclick", { button: 2 });
+    const ordinaryMenu = mouse("contextmenu", { button: 2 });
+    result["right-button activation scans a word and cancels only its own context menu"] =
+      rightLookup !== null && menu.defaultPrevented && rightClick.defaultPrevented && !ordinaryMenu.defaultPrevented;
 
     reset({ lookupMode: "activation", activationKey: "MouseMiddle" });
     harness.driver.setScanCandidate(null);
@@ -1285,6 +1388,8 @@ async function wheelKeybindCase() {
     ({ action, argument: "", key, modifiers, scopes: ["popup"], enabled: true, ...extra });
   const custom = await createHarness(undefined, { options: { keybinds: [
     bind("firstEntry", "WheelDown", ["ctrl"]),
+    bind("nextEntryDifferentDictionary", "WheelDown", ["shift"]),
+    bind("previousEntryDifferentDictionary", "WheelUp", ["shift"]),
     bind("nextEntry", "WheelDown", ["alt"], { argument: "1", enabled: false }),
   ] } });
   try {
@@ -1295,8 +1400,14 @@ async function wheelKeybindCase() {
     wheel(custom, custom.popup, -100, 1400);
     const zoom = !wheel(custom, custom.popup, -100, 1600, { ctrlKey: true });
     const unbound = custom.entryFocus().length === 1;
+    const shifted = wheel(custom, custom.popup, 0, 1800, { shiftKey: true, deltaX: 4 });
+    for (let step = 1; step <= 25; step += 1) wheel(custom, custom.popup, 0, 1800 + step * 10, { shiftKey: true, deltaX: 4 });
+    const reversed = wheel(custom, custom.popup, 0, 2100, { shiftKey: true, deltaX: -100 });
+    const shiftDirections = JSON.stringify(custom.entryFocus()) === JSON.stringify(["first", { dictionary: 1 },
+      { dictionary: 1 }, { dictionary: -1 }]);
     result["custom wheel keybinds follow their modifiers and enablement, and unbound wheels keep scrolling"] =
-      (remapped && zoom && unbound) || { remapped, zoom, unbound, focus: custom.entryFocus() };
+      (remapped && zoom && unbound && shifted && reversed && shiftDirections)
+      || { remapped, zoom, unbound, shifted, reversed, shiftDirections, focus: custom.entryFocus() };
   } finally {
     custom.close();
   }
@@ -1483,7 +1594,7 @@ describe("content script: activation and keybinds", () => {
   test("activation, scan delays and departures", async () => {
     const noteContent = await contentNoteStage({
       activation: async () => ({ ...await activationCase(), ...await scanDelayCase(), ...await definitionScanDelayCase(),
-        ...await cursorExitCase(), ...await activationButtonCase(),
+        ...await cursorExitCase(), ...await activationButtonCase(), ...await readerProfileCase(),
         ...await overlayDepartureCase(), ...await browserDepartureCase(), ...await audioPointerFocusCase() }),
     });
     for (const [name, passed] of Object.entries(noteContent?.activation ?? {})) {

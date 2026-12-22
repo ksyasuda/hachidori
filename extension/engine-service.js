@@ -39,9 +39,17 @@ import {
 } from "./dictionary-import.js";
 import { OVERLAY_MODE } from "./overlay-mode.js";
 import { dictionaryImportError, isImportMemoryError, nativeImportCall } from "./dictionary-import-errors.js";
+import { archiveHoldsRanks } from "./frequency-mode.js";
 // HDGlossary.parseTagList: the one U+0020 tag splitter the renderer, Anki and
 // the API host share; and the furigana split that withFurigana completes.
 import "./render/glossary.js";
+
+// A language code as profiles and packs name languages (docs/languages.md 2),
+// and the dictionary state's schema once it has profiles (4.2). The engine
+// keeps its own copies: it imports the profile code only once the records
+// have profiles.
+const LANGUAGE_CODE = /^[a-z]{2,3}$/u;
+const DICTIONARY_STATE_PROFILES_SCHEMA = 2;
 
 /*
  * Owns the single hoshidicts engine instance inside a dedicated Web Worker.
@@ -322,6 +330,28 @@ function withoutPersonalDictionary(reply, message) {
   return { ...reply, results };
 }
 
+// A reader's first request for a new lookup asks for only the results it
+// draws at once (#811). They are the head of the same full lookup, not a
+// lookup with a smaller maxResults: the engine orders equally ranked terms
+// differently under a smaller cap. `partial` tells the reader to ask for the rest.
+function firstResults(reply, message) {
+  const count = message.firstResults;
+  if (!Number.isInteger(count) || count < 1 || reply.results.length <= count) return reply;
+  return { ...reply, results: reply.results.slice(0, count), partial: true };
+}
+
+// Bee's rich kanji cards intentionally use term banks (including term-meta
+// character ranks) instead of Yomitan's flat native-kanji surface. Those
+// character ranks belong to the explicit clicked-kanji route, not word ranks
+// or their averages (#724). Canonical titles are unchanged by display aliases.
+function withoutKanjiWordFrequencies(reply) {
+  for (const { term } of reply.results) {
+    const index = term.frequencies.findIndex(group => group.dictionary === "Bee's Ultimate Kanji Dictionary");
+    if (index !== -1) term.frequencies.splice(index, 1);
+  }
+  return reply;
+}
+
 // Each glossary gets `tags`, its definitionTags as Yomitan's Translator expands
 // them from the dictionary's tag bank at 67db60d (_expandTagGroups, _createTag,
 // _mergeSimilarTags, _groupTags): a name is looked up by its part before ":",
@@ -385,7 +415,8 @@ function withDefinitionTags(reply) {
 // renderer makes alone: where the kana leave more than one split, the one that
 // reads (#459), and each run of kanji read one kanji at a time (#605), where
 // KANJIDIC's readings read none by Jitendex kanwa's readings and compounds as
-// well (#641). Every other reply stays as the engine wrote it. The readings
+// well (#641), then with one block of the run taking the rest of the reading
+// (#789). Every other reply stays as the engine wrote it. The readings
 // tables are imported and indexed as the engine starts (startEngine), so the
 // first lookup need not wait for them, and kept for the worker's life; each
 // kanji's readings are derived as it is needed.
@@ -996,9 +1027,18 @@ function longKeyLengthFromScanIndex(path) {
   return view.getUint16(12, true);
 }
 
-function readDictionaryIndex(path) {
-  const json = new TextDecoder().decode(engine.FS.readFile(`${path}/index.json`));
+function readDictionaryIndex(path, FS = engine.FS) {
+  const json = new TextDecoder().decode(FS.readFile(`${path}/index.json`));
   return parseJson(json, `${path}/index.json`);
+}
+
+function writeDictionaryIndex(path, index, FS = engine.FS) {
+  const indexPath = `${path}/index.json`;
+  // WasmFS's OPFS writeFile does not reliably truncate an existing file. This
+  // serialized rewrite can be shorter than the engine-generated index, leaving
+  // trailing JSON bytes if it overwrites the file in place.
+  FS.unlink(indexPath);
+  FS.writeFile(indexPath, new TextEncoder().encode(JSON.stringify(index)));
 }
 
 function importedIdentityFromIndex(path) {
@@ -1110,6 +1150,8 @@ const JAPANESE_PROFILE_ID = "ja";
 // languages in the records' order (hd_state_read's `languages`).
 let profileRecords = false;
 let recordLanguages = [];
+// Each profile's language, by profile id, while the records have profiles.
+let recordProfileLanguages = {};
 
 // The profile code (docs/languages.md 5): the packs' descriptors
 // (registry.js), the profile projections (reader-options.js) and the
@@ -1150,7 +1192,7 @@ function isObject(value) {
 // reader-options.js's hasDictionaryProfiles, without loading it: schema 2
 // with a profiles object. Any other state has the single-profile shape.
 function hasDictionaryProfiles(state) {
-  return isObject(state) && state.schemaVersion === 2 && isObject(state.profiles);
+  return isObject(state) && state.schemaVersion === DICTIONARY_STATE_PROFILES_SCHEMA && isObject(state.profiles);
 }
 
 function engineState(state) {
@@ -1180,12 +1222,15 @@ async function requestDictionaryStorage() {
     await loadProfileCode();
     profileRecords = true;
     recordLanguages = reply.languages.filter(code => typeof code === "string");
+    recordProfileLanguages = Object.fromEntries(Object.entries(reply.profileLanguages ?? {})
+      .filter(([, code]) => typeof code === "string"));
     // This engine's debug log redacts the records' languages too (docs/languages.md 8.5).
     setDebugLogLanguages(recordLanguages);
     return { state: engineState(reply.state), legacyDictionaries: null };
   }
   profileRecords = false;
   recordLanguages = [];
+  recordProfileLanguages = {};
   setDebugLogLanguages(recordLanguages);
   if (reply.state !== null && (
     reply.state?.schemaVersion !== 1
@@ -1268,7 +1313,7 @@ const JAPANESE_CUSTOM = Object.freeze({ language: null, identity: personalDictio
 function customRequest(message) {
   const language = message?.language ?? null;
   if (language === null) return JAPANESE_CUSTOM;
-  if (typeof language !== "string" || !/^[a-z]{2,3}$/u.test(language)) {
+  if (typeof language !== "string" || !LANGUAGE_CODE.test(language)) {
     throw new TypeError("the custom dictionary request named an invalid language");
   }
   const identity = personalDictionaryIdentity(language);
@@ -1287,7 +1332,7 @@ async function commitProfileCustomStorage(snapshot, source, semanticRevision, di
   const document = expectedCustomDocument(snapshot.document, source, semanticRevision);
   const { stored } = snapshot.state;
   const next = dictionaries === undefined ? null
-    : profileState.mergeEngineDictionaries(stored, dictionaries.map(withTargetLanguage));
+    : profileState.mergeEngineDictionaries(stored, dictionaries.map(withTargetLanguage), { languages: recordProfileLanguages });
   const changesState = next !== null
     && !(sameJsonValue(next.dictionaries, stored.dictionaries) && sameJsonValue(next.profiles, stored.profiles));
   const language = custom.language ?? JAPANESE_PROFILE_ID;
@@ -1437,7 +1482,8 @@ async function commitProfileDictionaryState(baseRevision, next) {
 async function commitDictionaryState(baseRevision, dictionaries, context = null) {
   if (context?.stored) {
     return commitProfileDictionaryState(baseRevision, profileState.mergeEngineDictionaries(context.stored,
-      dictionaries.map(withTargetLanguage), { profileId: context.profileId ?? JAPANESE_PROFILE_ID, joins: context.joins ?? [] }));
+      dictionaries.map(withTargetLanguage), { profileId: context.profileId ?? JAPANESE_PROFILE_ID, joins: context.joins ?? [],
+        languages: recordProfileLanguages }));
   }
   try {
     return await ask("hd_state_cas", { baseRevision, dictionaries });
@@ -1927,7 +1973,7 @@ async function fetchLanguageFile(code, name) {
 
 async function loadLanguagePack(code) {
   if (loadedLanguages.has(code)) return;
-  if (!/^[a-z]{2,3}$/u.test(code)) throw new Error(`invalid language code ${JSON.stringify(code)}`);
+  if (!LANGUAGE_CODE.test(code)) throw new Error(`invalid language code ${JSON.stringify(code)}`);
   const languageJson = await fetchLanguageFile(code, "language.json");
   const transforms = parseJson(languageJson, `${code}/language.json`)?.lookup?.transforms;
   const transformsJson = typeof transforms === "string" && transforms !== "" ? await fetchLanguageFile(code, transforms) : "";
@@ -2183,7 +2229,7 @@ async function profileCasReadback(commitError, baseRevision, next, wantsLanguage
     state: committed };
 }
 
-// Adding a language (docs/languages.md 5.2, 6.3 and 16.1). Under the
+// Adding a language (docs/languages.md 5.2, 6.3 and 16.3). Under the
 // mutation lock the engine loads the pack and strict-loads every package that
 // enters the loaded set (a re-added language's personal package); the
 // worker's hd_profile_cas writes options and dictionaryState together; then
@@ -2198,7 +2244,7 @@ async function addProfile(message) {
   }
   for (let attempt = 0; ; attempt += 1) {
     const snapshot = await requestDictionaryStorage();
-    const plan = addedProfileState(snapshot, language, message.firstRun === true);
+    const plan = addedProfileState(snapshot, language, message);
     const { loadedCount, reply } = await commitAddedProfile(snapshot, plan, language, message);
     if (reply.ok === true) {
       adoptProfileRecords(reply);
@@ -2213,23 +2259,37 @@ async function addProfile(message) {
 
 function addedLanguage(message) {
   const language = text(message.language);
-  if (!/^[a-z]{2,3}$/u.test(language)) throw new TypeError("the language request named no language");
+  if (!LANGUAGE_CODE.test(language)) throw new TypeError("the language request named no language");
   if (message.copyFrom !== undefined && typeof message.copyFrom !== "string") {
     throw new TypeError("the language request named an invalid profile to copy");
+  }
+  if (message.profileId !== undefined && (typeof message.profileId !== "string" || message.profileId === "")) {
+    throw new TypeError("the language request named an invalid new profile");
   }
   return language;
 }
 
-// The records an added language leaves: its profile, holding its personal
-// package when the library has one, and whether a package enters the set.
-function addedProfileState(snapshot, language, firstRun) {
+// A copied profile (docs/profiles.md 5.1) keeps its source's dictionary list
+// and enabled flags, and its tab groups under new ids, which stay unique
+// across profiles.
+function copiedProfileView(stored, sourceId) {
+  const source = stored.profiles[sourceId];
+  if (!source) throw profileRequestError("The profile to copy settings from was removed.", "profile-missing");
+  return { dictionaries: source.dictionaries.map((entry) => ({ ...entry })),
+    groups: source.groups.map((group) => ({ ...group, id: crypto.randomUUID(), dictionaryIds: [...group.dictionaryIds] })) };
+}
+
+// The records an added profile leaves: a new language's profile, holding its
+// personal package when the library has one, or a copy of a profile; and
+// whether a package enters the set.
+function addedProfileState(snapshot, language, message) {
   const stored = snapshot.state?.stored ?? withTargetLanguages(profileState.dictionaryStateWithProfiles(snapshot.state));
   const personal = personalDictionaryIdentity(language);
   const own = personal !== null && stored.dictionaries.some((row) => row.id === personal.id)
     ? [{ id: personal.id, enabled: true }] : [];
-  // A first-run choice makes the new profile the only one (section 16.1).
-  const profiles = { ...(firstRun ? {} : stored.profiles), [language]: { dictionaries: own, groups: [] } };
-  const next = { schemaVersion: 2, revision: stored.revision, dictionaries: stored.dictionaries, profiles };
+  const profiles = { ...stored.profiles, [message.profileId ?? language]: message.profileId === undefined
+    ? { dictionaries: own, groups: [] } : copiedProfileView(stored, message.copyFrom ?? JAPANESE_PROFILE_ID) };
+  const next = { schemaVersion: DICTIONARY_STATE_PROFILES_SCHEMA, revision: stored.revision, dictionaries: stored.dictionaries, profiles };
   const union = globalThis.HDReaderOptions.allPackages(next);
   const before = new Set((snapshot.state?.dictionaries ?? []).filter((row) => row.enabled !== false).map((row) => row.path));
   return { next, union, personal, baseRevision: snapshot.state?.revision ?? 0,
@@ -2256,7 +2316,8 @@ async function commitAddedProfile(snapshot, plan, language, message) {
 async function askProfileAdd(plan, language, message) {
   try {
     return await ask("hd_profile_cas", { action: "add", language, copyFrom: message.copyFrom,
-      firstRun: message.firstRun === true, baseRevision: plan.baseRevision,
+      ...(message.profileId === undefined ? {} : { profileId: message.profileId, name: message.name }),
+      baseRevision: plan.baseRevision,
       state: { dictionaries: plan.next.dictionaries, profiles: plan.next.profiles } });
   } catch (commitError) {
     return profileCasReadback(commitError, plan.baseRevision, plan.next, (languages) => languages.includes(language));
@@ -2335,8 +2396,10 @@ function removedLanguage(message) {
   if (profileId !== undefined && (typeof profileId !== "string" || profileId === "")) {
     throw new TypeError("the language request named an invalid profile");
   }
-  const language = profileId ?? text(message.language);
-  if (!/^[a-z]{2,3}$/u.test(language) || (profileId === undefined && !erase)) {
+  // Settings names the profile's language; a request that does not is for a
+  // profile whose id is its language's code (docs/profiles.md 5.3).
+  const language = message.language === undefined ? profileId : text(message.language);
+  if (!LANGUAGE_CODE.test(language) || (profileId === undefined && !erase)) {
     throw new TypeError("the language request named no language");
   }
   // An erase carries the document revision its confirmation read; a newer
@@ -2361,7 +2424,7 @@ function removedProfileState(stored, { erase, profileId, language }) {
   const kept = new Set(dictionaries.map((row) => row.id));
   const profiles = Object.fromEntries(Object.entries(stored.profiles).filter(([id]) => id !== profileId)
     .map(([id, profile]) => [id, { ...profile, dictionaries: profile.dictionaries.filter((entry) => kept.has(entry.id)) }]));
-  return { schemaVersion: 2, revision: stored.revision, dictionaries, profiles };
+  return { schemaVersion: DICTIONARY_STATE_PROFILES_SCHEMA, revision: stored.revision, dictionaries, profiles };
 }
 
 async function askProfileRemove({ erase, profileId, language }, stored, next, baseDocumentRevision) {
@@ -2370,8 +2433,10 @@ async function askProfileRemove({ erase, profileId, language }, stored, next, ba
       erase, baseRevision: stored.revision, ...(erase ? { baseDocumentRevision } : {}),
       state: { dictionaries: next.dictionaries, profiles: next.profiles } });
   } catch (commitError) {
+    // The committed profiles, keyed by id, show the removal; the language
+    // stays while another profile reads in it.
     return profileCasReadback(commitError, stored.revision, next,
-      (languages) => profileId === undefined || !languages.includes(language),
+      (languages) => profileId !== undefined || !languages.includes(language),
       erase ? { language, documentRevision: baseDocumentRevision } : null);
   }
 }
@@ -2630,12 +2695,7 @@ function retitleImportedPackage(generationRoot, currentTitle, nextTitle) {
   }
   moveDictionaryFiles(currentPath, nextPath, true);
   index.title = nextTitle;
-  const indexPath = `${nextPath}/index.json`;
-  // WasmFS's OPFS writeFile does not reliably truncate an existing file. This
-  // serialized rewrite can be shorter than the engine-generated index, leaving
-  // trailing JSON bytes if it overwrites the moved file in place.
-  engine.FS.unlink(indexPath);
-  engine.FS.writeFile(indexPath, new TextEncoder().encode(JSON.stringify(index)));
+  writeDictionaryIndex(nextPath, index);
 }
 
 async function cleanupCommittedDictionaries() {
@@ -2902,9 +2962,10 @@ function writeFileBytes(module, path, data) {
   }
 }
 
-// The stream is collected and written once; the importer maps the whole file
-// into the heap anyway, so holding the bytes in JavaScript until the stream ends
-// does not change the largest archive that can be imported.
+// The stream is collected and written once. WasmFS staging holds the whole
+// archive in the heap anyway (MEMFS keeps it; an OPFS write maps it), so holding
+// the bytes in JavaScript until the stream ends does not change the largest
+// archive that can be imported there.
 function concatenateParts(parts, byteLength) {
   if (parts.length === 1) {
     return parts[0];
@@ -2975,6 +3036,16 @@ function importStagingPaths(fileName, resources, diskRoot = null) {
   };
 }
 
+// The generated index keeps the archive's frequencyMode, except that a list
+// declaring occurrence counts whose values are ranks is stored as rank-based
+// (#684), so its averages and Auto direction treat it as one.
+async function correctRankFrequencyMode(module, archivePath, path) {
+  const index = nativeImportCall(module, () => readDictionaryIndex(path, module.FS));
+  if (index?.frequencyMode !== "occurrence-based") return;
+  if (!await archiveHoldsRanks(nativeImportCall(module, () => module.FS.readFile(archivePath)))) return;
+  nativeImportCall(module, () => writeDictionaryIndex(path, { ...index, frequencyMode: "rank-based" }, module.FS));
+}
+
 // Stages the archive in `module`'s scratch filesystem and runs its native
 // importer into `generationRoot`. Shared with the isolated import worker, whose
 // module is a second engine instance on the same OPFS root.
@@ -3027,6 +3098,9 @@ export async function importDictionaryArchive(
     }
     if (!report.success) {
       report.error = dictionaryImportError(report.error || "The engine returned no import error.", fileName, phase).message;
+    } else {
+      phase = "checking the frequency mode";
+      await correctRankFrequencyMode(module, archivePath, `${generationRoot}/${dictionaryFolderName(report.title)}`);
     }
     return report;
   } catch (error) {
@@ -3338,7 +3412,7 @@ async function runImportTransaction(
   resetEngine();
 
   // The archive is scratch: staging it in MEMFS instead of OPFS saves the
-  // proxied write, read-back mapping, and unlink (about 50 ms of hdw_import for
+  // proxied write, proxied reads, and unlink (about 50 ms of hdw_import for
   // Jitendex) and writes nothing to disk that the importer does not keep. The
   // heap holds one extra copy of the archive for the duration of the import.
   let report;
@@ -3849,6 +3923,8 @@ async function adoptRestoredLanguages(options) {
   const { hasProfiles, profiles } = globalThis.HDReaderOptions;
   profileRecords = hasProfiles(options);
   recordLanguages = profileRecords ? [...new Set(profiles(options).map(profile => profile.language))] : [];
+  recordProfileLanguages = profileRecords
+    ? Object.fromEntries(profiles(options).map(profile => [profile.id, profile.language])) : {};
   setDebugLogLanguages(recordLanguages);
   if (profileRecords) await loadLanguagePacks(recordLanguages, { all: true });
   else languageFailures = [];
@@ -4208,7 +4284,8 @@ const HANDLERS = {
       lookupArguments(message),
     );
     throwIfEngineFailed("hdw_lookup");
-    const reply = withDefinitionTags(withoutPersonalDictionary(termLookupReply(json, "hdw_lookup"), message));
+    const reply = withDefinitionTags(firstResults(withoutPersonalDictionary(
+      withoutKanjiWordFrequencies(termLookupReply(json, "hdw_lookup")), message), message));
     return kanaRuby(message) ? withFurigana(reply) : reply;
   },
 
@@ -4774,7 +4851,8 @@ export function startEngine() {
   started = true;
   // boot() never rejects: a failed start is latched in bootError, which
   // hd_status and every request needing the engine report.
-  void serialise(boot);
+  const booted = serialise(boot);
   // The first lookup's own import reports a failure (withFurigana).
   importKanjiReadings().catch(() => {});
+  return booted;
 }

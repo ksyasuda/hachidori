@@ -17,6 +17,7 @@ These instructions apply to the entire repository.
 ## Scope, tests, and guards
 
 - Implement the requested behavior rather than hypothetical adjacent requirements.
+- Before building a feature request, check whether Settings → Design → Custom CSS or Custom JavaScript can already achieve it. If it can, do not build it into Hachidori; answer the issue with the CSS or JavaScript instead.
 - Do not add speculative abstractions, fallbacks, compatibility layers, validation, resource limits, or safety guards. A new guard should address an explicit requirement, a reproducible failure, or a documented invariant, and its reason should be clear in the pull request.
 - Dictionary archives are user-selected local inputs. Do not invent fixed limits for archive bytes, entry counts, expanded size, or compression ratios unless the task explicitly requires them. Preserve existing path and import-staging correctness boundaries.
 - Do not add broad or extensive test coverage by default. Add a focused regression test when behavior changes or a bug needs to stay fixed; do not duplicate coverage already provided by a suitable suite.
@@ -30,7 +31,7 @@ These instructions apply to the entire repository.
 
 ## Issue #9 scope
 
-- The dictionary-only contract below limits dictionary-only tasks; it does not prohibit separately authorized E-series or L2-L5 work (L2 backup/restore, L3 per-dictionary update schedules, L4 lookup statistics and L5 definition blur). L3 intentionally extends D6's original global-only schedule. L1 profiles are authorized as per-language profiles by the owner's multi-language request (2026-11-01); [docs/languages.md](docs/languages.md) is their contract. L6 configurable/custom popup actions remain excluded, as does localization of the user interface; text in other languages is in scope through language packs.
+- The dictionary-only contract below limits dictionary-only tasks; it does not prohibit separately authorized E-series or L2-L5 work (L2 backup/restore, L3 per-dictionary update schedules, L4 lookup statistics and L5 definition blur). L3 intentionally extends D6's original global-only schedule. L1 profiles are authorized as per-language profiles by the owner's multi-language request (2026-11-01); [docs/languages.md](docs/languages.md) is their contract. L6 configurable/custom popup actions are authorized as More custom buttons by the owner's request in #765 (2026-11-15); [docs/custom-buttons-and-templates.md](docs/custom-buttons-and-templates.md) is their contract. Yomitan-style profiles with automatic switching are authorized by the owner's request in #796 (2026-11-27); [docs/profiles.md](docs/profiles.md) is their contract. Localization of the user interface remains excluded; text in other languages is in scope through language packs.
 
 ## Dictionary-only issue #9 contract
 
@@ -112,6 +113,12 @@ Run the narrowest existing checks that exercise the change:
 - Content scripts read their `HD*` namespaces and `chrome` through `globalThis`, never `window`: Firefox runs content scripts in a sandbox whose `window` is the page's.
 
 Do not claim a check that was not run. Report each command and its exact outcome in the pull request.
+
+## Debug report coverage
+
+- When adding or changing a feature, setting, theme, userscript capability, language/profile, storage record or integration, update Settings → Advanced → Troubleshooting → Get debug info (`extension/debug-info.js`) with the configuration and runtime state needed to diagnose it. Keep stored and effective settings, defaults, selected themes, custom CSS, userscripts and their registration, language packs and per-profile settings covered; use the production registries and option projections so new entries appear automatically.
+- Extend the focused debug-report contracts for any new shape or diagnostic probe. Keep probes independent so an unavailable API or service leaves an error in its own field and the rest of the report still downloads.
+- Redact credentials and summarize reader-authored content in every language. Include useful counts and revisions, never personal dictionary text, known/ignored word lists, lookup/search history rows, Anki notes or backup payloads. Update the troubleshooting description when the export's contents change.
 
 ## Performance
 
