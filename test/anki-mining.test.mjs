@@ -79,6 +79,23 @@ test("stats mining opts out of SubMiner enrichment without changing popup reques
   }
 });
 
+test("a direct add tells only SubMiner's proxy which notes it duplicates", async () => {
+  for (const subminerProxy of [true, false]) {
+    const f = fixture();
+    f.change({ duplicateScope: "model", duplicateBehavior: "new", subminerProxy });
+    const { invoke } = f.gateway;
+    const submitted = [];
+    f.gateway.invoke = async (action, params) => {
+      if (action === "addNote") submitted.push(params.subminerDuplicateNoteIds);
+      return invoke(action, params);
+    };
+    const service = createAnkiMiningService({ ...f.dependencies, prepareAdd: async () => ({ warnings: [] }) });
+    const { configKey } = await service.status();
+    for (let add = 0; add < 2; add += 1) assert.equal((await service.submit({ expression: "猫", configKey })).state, "added");
+    assert.deepEqual(submitted, [[], subminerProxy ? [123] : []]);
+  }
+});
+
 test("explicit add-anyway skips indexed and native duplicate checks without changing the saved policy", async t => {
   for (const duplicateBehavior of ["prevent", "overwrite"]) for (const indexed of [true, false]) {
     await t.test(`${duplicateBehavior}, indexed=${indexed}`, async () => {

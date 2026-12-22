@@ -291,7 +291,7 @@ export function createAnkiWorkerService({
     if (nativeDuplicateCheck(current)) return;
     const first = current.resolved.templates[current.discovery.fields[0]];
     const firstFieldAudio = ankiTemplateMarkerNames(first.value).includes("audio");
-    const wanted = firstFieldAudio || (!preflight && current.config.prepareAudioBeforeWrite
+    const wanted = firstFieldAudio || (!preflight && current.config.subminerProxy
       && Object.values(current.resolved.templates).some(template => ankiTemplateMarkerNames(template.value).includes("audio")));
     if (!wanted || !current.config.audioSources.length) return;
     let prepared;
@@ -327,7 +327,7 @@ export function createAnkiWorkerService({
         ...inLanguage(template, profile),
         ...(button === null ? {} : { markerSubstitutions: button.markers }),
         audioSources: options.audioSources.filter(source => source.enabled),
-        prepareAudioBeforeWrite: await gateway.isSubminerEndpoint?.(template.url) === true,
+        subminerProxy: await gateway.isSubminerEndpoint?.(template.url) === true,
         // Part of the checked configuration, so toggling Smaller Anki cards or
         // Compact popup and Anki between a preflight and Add refuses the stale Add.
         compactGlossary: options.smallerAnkiCards === true,

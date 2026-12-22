@@ -479,12 +479,23 @@ export function createAnkiMiningService({
     return replies;
   }
 
+  // SubMiner groups a new duplicate with the notes the configured scope already
+  // holds. A direct add never learns which those are, so its proxy gets them from
+  // the index; without them SubMiner searches more broadly itself.
+  async function directDuplicateNoteIds({ config, invoke }, request) {
+    if (config.subminerProxy !== true || config.duplicateBehavior !== "new" || request.allowDuplicate === true
+        || await duplicateIndex.source(config) === null) return [];
+    return (await duplicateIndex.lookup(config, request.term?.expression ?? request.expression, invoke)).noteIds;
+  }
+
   async function write(request) {
     const prepared = await prepare(request, true);
     const direct = typeof prepareAdd === "function" && nativeDuplicateCheck(prepared);
     // The actual add is the authoritative duplicate/empty/cloze check. A
     // second preflight adds latency without closing a race against Anki edits.
-    const checked = direct ? { canAdd: true } : await decision(prepared, request, duplicateIndex);
+    const checked = direct
+      ? { canAdd: true, noteIds: await directDuplicateNoteIds(prepared, request) }
+      : await decision(prepared, request, duplicateIndex);
     if (!checked.canAdd) return { state: checked.state, error: checked.error,
       action: checked.action, noteIds: checked.noteIds };
     const { config, configJson, firstField, note, invoke } = prepared;
