@@ -1,18 +1,18 @@
 {
   "repository": "https://github.com/bee-san/hachidori",
-  "revision": "d959a09810cbbcbf8a6113a154a45dfb2f0a88ae",
+  "revision": "6dc503963305a028bf454707916327f3eceb35bb",
   "hoshidicts": {
     "repository": "https://github.com/bee-san/hoshidicts",
-    "revision": "9c4ccdf572fa3d74ad677ac64d996879c8b37c7a"
+    "revision": "2b6a697775ee1bb27a5def853f38e98a2e2442cb"
   },
   "license": "GPL-3.0-or-later",
   "artifacts": {
     "extension/vendor/hoshidicts-threaded-idbfs.mjs": "d08c5eeeacb3b23a20aef1d420b5e75be6641f29f3820bb36db3c752dc69198b",
-    "extension/vendor/hoshidicts-threaded-idbfs.wasm": "83e0bcb1986a8d9d8dbc33733036f7b943cf4fe0e2e0f9c15f24b242bf70218f",
+    "extension/vendor/hoshidicts-threaded-idbfs.wasm": "98fb62ae90468888825fccc512ba33eb7abfc57d874fb294dd123a32a41a0540",
     "extension/vendor/hoshidicts-threaded.mjs": "3a6d5dbaf51fd8f85dfbf00d1ca470af6c83d4b827156d0932ddfd746ee2aa24",
-    "extension/vendor/hoshidicts-threaded.wasm": "4c5e40fb210313b7bfa9c4bdedb91fd2e04ddbce182a6c2b4081430afffff92a",
+    "extension/vendor/hoshidicts-threaded.wasm": "bc773047a40da2a3c6c89a7349f6a9b1b4bb989dd4d4d2833ef4e2ecd39ce47c",
     "extension/vendor/hoshidicts.mjs": "80777e250a1f5b2b4ad29363e517656de1466a3d9c5a2369c850b6bce7d9215c",
-    "extension/vendor/hoshidicts.wasm": "bb5245eb8ea173a9f4ec057d18f3bfb3603eae8af8ee5be71900bfedf04f4228"
+    "extension/vendor/hoshidicts.wasm": "bfbd1c25aea3b4db6518cc35c882583223d02b0f296c74885bd70630d209f0c7"
   },
   "localChanges": [
     "Expose popup host attributes, successful lookups, mouse events and host commands to SubMiner; visibility uses native Hachidori events.",
