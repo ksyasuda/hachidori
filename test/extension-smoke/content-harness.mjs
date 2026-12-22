@@ -22,7 +22,7 @@ let JSDOM;
 
 const settle = () => new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
 
-async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "term" }, { holdLookupStats = false, options: optionOverrides = {}, deferInitialStorage = false, url = "https://example.test/", dock = null, userScripts = false, prebuildUi = true } = {}) {
+async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "term" }, { holdLookupStats = false, options: optionOverrides = {}, deferInitialStorage = false, url = "https://example.test/", dock = null, userScripts = false, prebuildUi = true, characterDictionary = null } = {}) {
   const dom = new JSDOM(
     "<!doctype html><body><span id=anchor>\u98df\u3079\u305f</span></body>",
     {
@@ -177,7 +177,7 @@ async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "t
     dictionaries: [genericPackage({
       favorite: true,
       kanjiCount: kanjiClickDictionary?.kind === "kanji" ? 1 : 0,
-    })],
+    }), ...(characterDictionary ? [genericPackage({ id: "character", title: characterDictionary })] : [])],
   };
   const runtimeListeners = new Set();
   window.chrome = {
@@ -317,6 +317,8 @@ async function createHarness(kanjiClickDictionary = { title: "Generic", kind: "t
   window.eval(readFileSync(resolve(EXTENSION, "word-highlights.js"), "utf8"));
   window.eval(readFileSync(resolve(EXTENSION, "content-dictionaries.js"), "utf8"));
   window.eval(readFileSync(resolve(EXTENSION, "content-scan.js"), "utf8"));
+  // SubMiner's host bridge, for the cases that name its character dictionary.
+  if (characterDictionary) window.eval(readFileSync(resolve(EXTENSION, "subminer-host.js"), "utf8"));
   window.eval(instrumented);
   const driver = window.__hachidoriContentNoteSmoke;
   // The search page's results area (#610), docked before the reader builds its popup.

@@ -74,6 +74,24 @@ async function progressiveLookupCase() {
   }
 }
 
+// SubMiner's character names move ahead of equally ranked words, so with its
+// dictionary installed the first result is known only from the whole list.
+async function characterLookupCase() {
+  const title = "SubMiner Character Dictionary";
+  const harness = await createHarness(undefined, { characterDictionary: title });
+  try {
+    const lookup = harness.driver.runLookup(harness.candidate);
+    const only = harness.take("hd_lookup");
+    harness.reply(only, { dictionaryCount: 2, results: [
+      harness.term(harness.candidate.query), harness.term(harness.candidate.query, title)] });
+    await lookup;
+    return only.request.firstResults === undefined && harness.take("hd_lookup") === null
+      && harness.render().results[0].term.glossaries[0].dictionary === title;
+  } finally {
+    harness.close();
+  }
+}
+
 async function kanjiNavigationCase() {
   const outcomes = {};
   const harness = await createHarness({ title: "Generic", kind: "kanji" });
@@ -579,6 +597,8 @@ describe("content script: popup", () => {
 
   test("progressive lookups", async () => {
     for (const [name, passed] of Object.entries(await progressiveLookupCase())) check(name, passed, String(passed));
+    check("a lookup that SubMiner's character names may reorder asks for the whole list at once",
+      await characterLookupCase());
   });
 
   test("lookup failures", async () => {
